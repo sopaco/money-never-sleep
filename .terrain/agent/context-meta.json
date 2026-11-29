@@ -2,9 +2,9 @@
   "project": "money-never-sleep",
   "repo_path": ".",
   "output_file": "context.md",
-  "generated_at": "2026-11-23T13:15:48.616179+00:00",
-  "section_count": 6,
-  "char_count": 13301,
-  "baseline_git_head": "a9d7f4e53052e699fe349e8b1be496fec5e05546",
+  "generated_at": "2026-11-29T05:01:51.417698+00:00",
+  "section_count": 13,
+  "char_count": 22899,
+  "baseline_git_head": "a3c5d080764c2fd273074bb3463f8218f2f7dd6f",
   "language": "zh-CN"
 }
