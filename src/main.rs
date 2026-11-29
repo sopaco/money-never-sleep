@@ -1,19 +1,14 @@
-mod backtest;
-mod cli;
-mod config;
-mod db;
-mod market;
-mod metrics;
-mod models;
-mod quote;
-mod report;
-mod sentiment;
-mod signal;
-mod strategy;
+// The engine is a library so the GUI can call it directly instead of parsing
+// CLI output. This binary keeps only argument parsing and terminal rendering.
+#[allow(unused_imports)]
+use money_never_sleep::{
+    app, audit, backtest, cli, config, db, guardrail, live_data, market, metrics, models, quote,
+    report, sentiment, signal, strategy,
+};
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use cli::{BacktestAction, CashAction, Commands};
+use cli::{BacktestAction, CashAction, Commands, ConfigAction};
 use comfy_table::{Cell, Color, Table, modifiers::UTF8_ROUND_CORNERS, presets::UTF8_FULL};
 use config::AppConfig;
 
@@ -23,13 +18,18 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Commands::Init { force } => cmd_init(force)?,
-        Commands::Config { key, value } => cmd_config(key, value)?,
+        Commands::Config { action, key, value } => match action {
+            None => cmd_config(key, value)?,
+            Some(ConfigAction::Params) => cmd_config_params()?,
+        },
         Commands::Cash { action } => match action {
             None => cmd_cash()?,
             Some(CashAction::Set { amount }) => cmd_cash_set(amount)?,
-            Some(CashAction::Add { amount }) => cmd_cash_add(amount)?,
+            Some(CashAction::Deposit { amount, note }) => cmd_cash_deposit(amount, note)?,
+            Some(CashAction::Withdraw { amount, note }) => cmd_cash_withdraw(amount, note)?,
         },
         Commands::Portfolio => cmd_portfolio()?,
+        Commands::Performance => cmd_performance()?,
         Commands::Add {
             code,
             name,
@@ -49,18 +49,29 @@ async fn main() -> Result<()> {
         Commands::Remove { code } => cmd_remove(&code)?,
         Commands::Sentiment => cmd_sentiment().await?,
         Commands::Report { decide } => cmd_report(decide).await?,
+        Commands::Today { decide, quiet } => cmd_today(decide, quiet).await?,
+        Commands::Plan { monthly } => cmd_plan(monthly)?,
+        Commands::Guard => cmd_guard()?,
         Commands::History { limit } => cmd_history(limit)?,
-        Commands::Backtest { action } => match action {
-            None => cmd_backtest(None, None)?,
-            Some(BacktestAction::Run { config, compare }) => cmd_backtest(config, compare)?,
+        Commands::Backtest {
+            action,
+            config,
+            compare,
+        } => match action {
+            None => cmd_backtest_audit(config)?,
+            Some(BacktestAction::Mirror) => cmd_backtest_mirror(config)?,
+            Some(BacktestAction::Asset { dataset }) => cmd_backtest_asset(config, &dataset)?,
+            Some(BacktestAction::UpdateData) => cmd_backtest_update_data()?,
+            Some(BacktestAction::ValidateFull { iterations }) => {
+                cmd_backtest_validate_full(config, iterations)?
+            }
+            Some(BacktestAction::Legacy) => cmd_backtest_legacy(config, compare)?,
             Some(BacktestAction::Validate { iterations, block }) => {
                 cmd_backtest_validate(iterations, block)?
             }
-            Some(BacktestAction::Params) => cmd_backtest_params()?,
         },
         Commands::UpdatePrices => cmd_update_prices().await?,
         Commands::Market => cmd_market().await?,
-        Commands::MarketIndices => cmd_market_indices().await?,
         Commands::Analyze { symbol } => cmd_analyze(&symbol).await?,
     }
 
@@ -98,26 +109,33 @@ fn cmd_init(force: bool) -> Result<()> {
         }
     }
 
-    // 用户确认后，删除旧的数据库文件
     if db_exists {
         std::fs::remove_file(&db_path)
             .with_context(|| format!("删除数据库失败: {}", db_path.display()))?;
     }
 
-    let config = AppConfig::default_config();
+    let mut config = AppConfig::default_config();
+    config.apply_profile(config::RiskProfile::Balanced);
     config.save()?;
 
     let db = db::Database::open()?;
     drop(db);
 
-    // 创建报告输出目录
-    let report_dir = &config.settings.report_output_dir;
-    std::fs::create_dir_all(report_dir)?;
+    let report_dir = config.report_dir();
+    std::fs::create_dir_all(&report_dir)?;
 
     println!("✓ 初始化完成");
     println!("  配置文件: {}", config_path.display());
     println!("  数据库:   {}", db_path.display());
-    println!("  报告目录: {}", report_dir);
+    println!("  报告目录: {}", report_dir.display());
+    println!(
+        "  风险档位: {}（中性档目标 {:.0}%，用 `mns config profile <none|steady|balanced|aggressive>` 切换）",
+        config.profile_label(),
+        config.effective_neutral_weight()
+    );
+    println!(
+        "  档位语义: 档位抬高常驻仓位并收窄择时摆幅（不降低风险）；追求最小回撤可选 none（曲线原样）"
+    );
     Ok(())
 }
 
@@ -126,34 +144,129 @@ fn cmd_config(key: Option<String>, value: Option<String>) -> Result<()> {
 
     match (key, value) {
         (None, None) => {
-            // 显示全部配置
             let content = toml::to_string_pretty(&config)?;
             println!("{}", content);
         }
-        (Some(k), None) => {
-            // 显示某个配置项
-            match config.get_value(&k) {
-                Some(v) => println!("{} = {}", k, v),
-                None => anyhow::bail!("未知的配置项: {}", k),
-            }
-        }
+        (Some(k), None) => match config.get_value(&k) {
+            Some(v) => println!("{} = {}", k, v),
+            None => anyhow::bail!("未知的配置项: {}", k),
+        },
         (Some(k), Some(v)) => {
             // 修改配置项：校验通过后才落盘，避免写出无法加载的配置
+            let old_config = config.clone();
             config.set_value(&k, &v)?;
             config.validate()?;
             config.save()?;
             println!("✓ {} = {}", k, v);
+            // 档位类改动会立即重锚目标仓位——切换前预告将引发的调仓规模
+            // （带宽/平滑/确认管不到这个盲区），见 P1-5。
+            if k == "profile" || k == "profile.core_blend" {
+                print_profile_switch_preview(&old_config, &config);
+            }
         }
         (None, Some(_)) => unreachable!(),
     }
     Ok(())
 }
 
+/// `mns config profile` 切换后的调仓影响预告（W5）。
+///
+/// 用最新本地恐贪快照算决策分数，对比新旧档位的目标仓位与当前实际权重，
+/// 预告"下次决策日预计需要买/卖多少"。本地无数据时降级为一句说明，
+/// 不阻塞配置修改本身。
+fn print_profile_switch_preview(old: &AppConfig, new: &AppConfig) {
+    let attempted = (|| -> Result<()> {
+        let db = db::Database::open()?;
+        let history = db.recent_fear_greed_scores(90)?;
+        let Some((&(snap_date, latest), _)) = history.split_last() else {
+            println!("  （本地无恐贪快照，跳过调仓影响预告——运行一次 mns report 后可得）");
+            return Ok(());
+        };
+        // split_last 的 rest 是切片；signal::compute 需要 Vec（不含"今天"的升序历史）
+        let rest: money_never_sleep::signal::ScoreHistory = history[..history.len() - 1].to_vec();
+        let today = chrono::Local::now().date_naive();
+        let signal = signal::compute(new, latest, &rest, today);
+        let cash = db.get_cash_balance()?;
+        let positions = db.list_positions()?;
+        let impact =
+            strategy::profile_switch_impact(old, new, signal.effective_score, cash, &positions);
+
+        if impact.current_risk <= 0.0 && cash <= 0.0 {
+            println!("  （账户未注资，跳过调仓影响预告）");
+            return Ok(());
+        }
+        println!(
+            "  ▸ 档位切换预告（快照 {}，决策分数 {:.1}）:",
+            snap_date.format("%Y-%m-%d"),
+            signal.effective_score
+        );
+        println!(
+            "    目标风险仓位: {:.1}% → {:.1}%（当前实际 {:.1}%）",
+            impact.old_target, impact.new_target, impact.current_risk
+        );
+        if impact.in_band {
+            println!(
+                "    下次决策日预计无需调仓（偏离 {:+.1}pp 在带宽 ±{:.1}pp 内）",
+                impact.drift_pp, new.rebalance.band_pp
+            );
+        } else {
+            println!(
+                "    下次决策日预计需{}约 ¥{:.0}（偏离 {:+.1}pp；实际执行还受各腿带宽/最短持有期约束）",
+                impact.direction, impact.est_amount, impact.drift_pp
+            );
+        }
+        Ok(())
+    })();
+    if let Err(e) = attempted {
+        println!("  （调仓影响预告不可用: {}）", e);
+    }
+}
+
 fn cmd_cash() -> Result<()> {
     let db = db::Database::open()?;
     let balance = db.get_cash_balance()?;
     println!("现金余额: ¥{:.2}", balance);
+
+    // C1：余额 + 最近 5 条外部流水，让"钱从哪来"一眼可查
+    let flows = db.list_cash_flows(5)?;
+    if flows.is_empty() {
+        println!("（暂无流水；外部资金进出用 mns cash deposit / withdraw）");
+    } else {
+        println!("\n最近流水:");
+        let mut table = Table::new();
+        table
+            .load_preset(UTF8_FULL)
+            .apply_modifier(UTF8_ROUND_CORNERS);
+        table.set_header(vec![
+            Cell::new("日期"),
+            Cell::new("类型"),
+            Cell::new("金额"),
+            Cell::new("备注"),
+        ]);
+        for f in &flows {
+            table.add_row(vec![
+                Cell::new(f.flow_date.format("%Y-%m-%d").to_string()),
+                Cell::new(flow_kind_cn(&f.kind)),
+                Cell::new(format!("{:+.2}", f.amount)),
+                Cell::new(f.note.clone().unwrap_or_default()),
+            ]);
+        }
+        for line in table.to_string().lines() {
+            println!("  {}", line);
+        }
+    }
     Ok(())
+}
+
+/// 台账类型 → 中文（展示用）。
+fn flow_kind_cn(kind: &str) -> &'static str {
+    match kind {
+        "deposit" => "入金",
+        "withdraw" => "出金",
+        "opening" => "期初",
+        "adjust" => "调整",
+        _ => "未知",
+    }
 }
 
 fn cmd_cash_set(amount: f64) -> Result<()> {
@@ -161,15 +274,64 @@ fn cmd_cash_set(amount: f64) -> Result<()> {
         anyhow::bail!("现金余额不能为负数: {}", amount);
     }
     let db = db::Database::open()?;
+    let old = db.get_cash_balance()?;
     db.set_cash_balance(amount)?;
-    println!("✓ 现金余额已设置为: ¥{:.2}", amount);
+    // C1：set 是纠错工具，但每次纠错都记 adjust 流水（带 原值→新值），
+    // 保证余额历史可以从台账重建；无变化则不记（避免噪声）
+    let delta = amount - old;
+    if delta.abs() >= 0.005 {
+        let today = chrono::Local::now().date_naive();
+        db.add_cash_flow(
+            today,
+            delta,
+            "adjust",
+            Some(&format!("余额纠错: ¥{:.2} → ¥{:.2}", old, amount)),
+        )?;
+        println!(
+            "✓ 现金余额已设置为: ¥{:.2}（已记调整流水 {:+.2}）",
+            amount, delta
+        );
+    } else {
+        println!("✓ 现金余额已设置为: ¥{:.2}", amount);
+    }
+    app::publish_butler_ledger("adjust");
     Ok(())
 }
 
-fn cmd_cash_add(amount: f64) -> Result<()> {
+/// C1：外部入金——资金进入组合的主通道（XIRR 口径的资金流入）。
+fn cmd_cash_deposit(amount: f64, note: Option<String>) -> Result<()> {
+    if amount <= 0.0 {
+        anyhow::bail!("入金金额必须为正数: {}", amount);
+    }
     let db = db::Database::open()?;
     let new_balance = db.add_cash(amount)?;
-    println!("✓ 已增加 ¥{:.2}，当前余额: ¥{:.2}", amount, new_balance);
+    let today = chrono::Local::now().date_naive();
+    db.add_cash_flow(today, amount, "deposit", note.as_deref())?;
+    println!("✓ 入金 ¥{:.2}，当前余额: ¥{:.2}", amount, new_balance);
+    app::publish_butler_ledger("deposit");
+    Ok(())
+}
+
+/// C1：外部出金——资金离开组合（XIRR 口径的资金流出）。
+fn cmd_cash_withdraw(amount: f64, note: Option<String>) -> Result<()> {
+    if amount <= 0.0 {
+        anyhow::bail!("出金金额必须为正数: {}", amount);
+    }
+    let db = db::Database::open()?;
+    let balance = db.get_cash_balance()?;
+    if amount > balance + 0.005 {
+        anyhow::bail!(
+            "出金超过现金余额（当前 ¥{:.2}，要取出 ¥{:.2}）。若资金在持仓里，\
+             请先用 mns sell 落账再取",
+            balance,
+            amount
+        );
+    }
+    db.set_cash_balance(balance - amount)?;
+    let today = chrono::Local::now().date_naive();
+    db.add_cash_flow(today, -amount, "withdraw", note.as_deref())?;
+    println!("✓ 出金 ¥{:.2}，当前余额: ¥{:.2}", amount, balance - amount);
+    app::publish_butler_ledger("withdraw");
     Ok(())
 }
 
@@ -253,6 +415,257 @@ fn cmd_portfolio() -> Result<()> {
     Ok(())
 }
 
+/// C2 组合仪表盘：只读性能视图，零写入（常用路径保持轻量，此为单独入口）。
+///
+/// 章节与数据源：
+/// 1. 组合 XIRR —— cash_flows 全部外部流水 + 当日终值（金额加权，资金
+///    何时到账才算数）；metrics::xirr 本就支持不规则日期流，只需把台账
+///    的「入金为正」翻转成 XIRR 的「投入为负」。
+/// 2. 实际最大回撤 —— portfolio_snapshots 的 total_value 日序列（C3 积累）。
+/// 3. 对照策略预期 —— 参考值现场计算（当前配置 × 内置数据集，单引擎秒级），
+///    不硬编码回测数字——数字会过期（与 W1 同一决策）。
+/// 4. 资产曲线摘要 —— 快照序列的期初/当前/峰值/谷值。
+/// 5. 趋势锚就绪进度（C4）—— price_history 每腿最长净值历史天数。
+fn cmd_performance() -> Result<()> {
+    use backtest::{BacktestConfig, Engine, SignalConfig};
+
+    let db = db::Database::open()?;
+    let config = AppConfig::load()?;
+    let positions = db.list_positions()?;
+    let cash = db.get_cash_balance()?;
+    let today = chrono::Local::now().date_naive();
+    // 终值与账户概览同口径（无现价时退回成本）
+    let holdings_value: f64 = positions
+        .iter()
+        .map(|p| p.market_value_or_cost())
+        .sum::<f64>()
+        + 0.0;
+    let terminal = cash + holdings_value;
+
+    println!("═════════════════════════════════════════════════");
+    println!(" 组合绩效仪表盘（只读） {}", today.format("%Y-%m-%d"));
+    println!("═════════════════════════════════════════════════");
+
+    // ── 1. 组合 XIRR ─────────────────────────────
+    println!("\n【组合 XIRR（金额加权）】");
+    let flows = db.all_cash_flows()?;
+    let ledger: Vec<(chrono::NaiveDate, f64)> =
+        flows.iter().map(|f| (f.flow_date, f.amount)).collect();
+    let net_inflow: f64 = flows.iter().map(|f| f.amount).sum::<f64>() + 0.0;
+    let flow_days = flows
+        .first()
+        .map(|f| (today - f.flow_date).num_days())
+        .unwrap_or(0);
+    if flows.is_empty() {
+        println!("  暂无台账记录");
+    } else {
+        println!(
+            "  外部净流入: ¥{:.2}（{} 笔，自 {} 起，追踪 {} 天）",
+            net_inflow,
+            flows.len(),
+            flows.first().unwrap().flow_date.format("%Y-%m-%d"),
+            flow_days
+        );
+        println!("  当前总资产: ¥{:.2}", terminal);
+        let xirr_flows = metrics::xirr_flows_from_ledger(&ledger, terminal, today);
+        match metrics::xirr(&xirr_flows) {
+            Some(x) => {
+                println!("  XIRR: {:+.2}%", x * 100.0);
+                if flow_days < 30 {
+                    println!("  （追踪 {} 天，样本过短，仅供参考）", flow_days);
+                }
+            }
+            None => println!("  XIRR: 暂无法计算（无符号相反的现金流——余额与市值均为 0？）"),
+        }
+    }
+
+    // ── 2. 实际最大回撤 ─────────────────────────
+    println!("\n【实际最大回撤】（基于每日总资产快照）");
+    let series = db.portfolio_snapshot_series()?;
+    let curve_days = series
+        .first()
+        .map(|(d, _)| (today - *d).num_days())
+        .unwrap_or(0);
+    let actual_dd = metrics::drawdown_summary(&series);
+    match (&actual_dd, series.last()) {
+        (Some(s), Some(&(last_date, last_value))) => {
+            println!(
+                "  最大回撤: {:.2}%（峰值 ¥{:.2} @ {} → 谷值 ¥{:.2} @ {}）",
+                s.max_dd * 100.0,
+                s.peak_value,
+                s.peak_date.format("%Y-%m-%d"),
+                s.trough_value,
+                s.trough_date.format("%Y-%m-%d")
+            );
+            if last_value < s.all_time_peak && s.all_time_peak > 0.0 {
+                println!(
+                    "  当前距峰值: {:.2}%（全期峰值 ¥{:.2} @ {}，当前 ¥{:.2} @ {}）",
+                    (s.all_time_peak - last_value) / s.all_time_peak * 100.0,
+                    s.all_time_peak,
+                    s.all_time_peak_date.format("%Y-%m-%d"),
+                    last_value,
+                    last_date.format("%Y-%m-%d")
+                );
+            } else {
+                println!("  当前即全期峰值（¥{:.2}）", last_value);
+            }
+            println!(
+                "  （{} 个数据点，自 {} 起积累）",
+                series.len(),
+                series.first().unwrap().0.format("%Y-%m-%d")
+            );
+        }
+        _ => println!("  暂无足够数据点（需 ≥2 天快照；mns report / mns today 每日积累）"),
+    }
+
+    // ── 3. 对照策略预期 ─────────────────────────
+    // 参考值现场计算：单引擎 + 当前配置（与实盘一致的情绪锚 SignalConfig::default），
+    // 不跑对比矩阵。回测口径：初始 10 万 + 年注资 5 万（与 mns backtest 相同）。
+    println!("\n【对照策略预期】（参考值现场计算，非硬编码）");
+    let rows = backtest::load_main();
+    if rows.is_empty() {
+        println!("  回测数据集为空，无法生成参考值");
+    } else {
+        let bt = BacktestConfig::spanning(&rows, 100_000.0, 50_000.0);
+        let bt_result = backtest::run(
+            &config,
+            &bt,
+            &SignalConfig::default(),
+            Engine::TargetWeight,
+            &rows,
+        );
+        let dd_str = match &actual_dd {
+            Some(s) => format!("{:.2}%", s.max_dd * 100.0),
+            None => "暂无数据".to_string(),
+        };
+        let xirr_str = metrics::xirr(&metrics::xirr_flows_from_ledger(&ledger, terminal, today))
+            .map(|x| format!("{:+.2}%", x * 100.0))
+            .unwrap_or_else(|| "暂无法计算".to_string());
+        println!(
+            "  回测口径: {} ~ {}（当前配置，情绪锚目标仓位引擎）",
+            bt.start_date.format("%Y-%m"),
+            bt.end_date.format("%Y-%m")
+        );
+        println!(
+            "  实际最大回撤 {} vs 回测 {:.2}%",
+            dd_str,
+            bt_result.max_drawdown * 100.0
+        );
+        println!(
+            "  实际 XIRR    {} vs 回测 {:.2}%",
+            xirr_str,
+            bt_result.xirr * 100.0
+        );
+        if curve_days >= 90 {
+            match &actual_dd {
+                Some(s) if s.max_dd <= bt_result.max_drawdown + 1e-9 => {
+                    println!("  判定: 在策略预期内（实际回撤未超回测口径）")
+                }
+                Some(_) => {
+                    println!("  判定: 偏离预期——实际回撤超过回测口径，建议核对执行纪律与数据记录")
+                }
+                None => println!("  判定: 数据不足（无快照序列）"),
+            }
+        } else {
+            println!(
+                "  （追踪 {} 天 < 90 天，对照仅供参考，不做判定）",
+                curve_days
+            );
+        }
+        println!("  （回测为历史区间模拟，实际环境可能不同；不做统计显著性声明）");
+    }
+
+    // ── 4. 资产曲线摘要 ─────────────────────────
+    println!("\n【资产曲线摘要】");
+    if series.is_empty() {
+        println!("  暂无快照（mns report / mns today 每日积累）");
+    } else {
+        let first = series.first().unwrap();
+        let last = series.last().unwrap();
+        let mut peak = series[0];
+        let mut trough = series[0];
+        for &p in &series {
+            if p.1 > peak.1 {
+                peak = p;
+            }
+            if p.1 < trough.1 {
+                trough = p;
+            }
+        }
+        println!(
+            "  期初: ¥{:.2}（{}） → 当前: ¥{:.2}（{}）",
+            first.1,
+            first.0.format("%Y-%m-%d"),
+            last.1,
+            last.0.format("%Y-%m-%d")
+        );
+        println!(
+            "  峰值: ¥{:.2}（{}） · 谷值: ¥{:.2}（{}）",
+            peak.1,
+            peak.0.format("%Y-%m-%d"),
+            trough.1,
+            trough.0.format("%Y-%m-%d")
+        );
+    }
+
+    // ── 5. 趋势锚就绪进度（C4）───────────────────
+    // 每腿取该腿内历史最长的净值天数；达标不自动切换信号锚——切换是独立的
+    // 产品决策（需先对照验证），此处只积累 + 报告。
+    println!("\n【趋势锚就绪进度】");
+    let legs = [
+        ("us_stocks", "美股"),
+        ("cn_stocks", "A股"),
+        ("counter_cyclical", "逆周期(黄金)"),
+    ];
+    let mut all_ready = true;
+    for (cat, name) in legs {
+        let members: Vec<&money_never_sleep::models::Position> =
+            positions.iter().filter(|p| p.category == cat).collect();
+        if members.is_empty() {
+            println!("  · {}: —（无持仓）", name);
+            all_ready = false;
+            continue;
+        }
+        // 腿级聚合：取该腿内 span 最长的成员
+        let mut best_days: i64 = -1;
+        let mut best_start: Option<chrono::NaiveDate> = None;
+        for p in &members {
+            if let Some((lo, hi)) = db.price_history_span(&p.asset_code)? {
+                let days = (hi - lo).num_days();
+                if days > best_days {
+                    best_days = days;
+                    best_start = Some(lo);
+                }
+            }
+        }
+        match best_start {
+            Some(lo) => {
+                let days = best_days.max(0);
+                println!(
+                    "  · {}: {}/365 天（{} 起）",
+                    name,
+                    days,
+                    lo.format("%Y-%m-%d")
+                );
+                if days < 365 {
+                    all_ready = false;
+                }
+            }
+            None => {
+                println!("  · {}: 0/365 天（无本地价格记录）", name);
+                all_ready = false;
+            }
+        }
+    }
+    if all_ready {
+        println!("  ✓ 已就绪，等待产品决策启用（切换信号锚前需先对照验证）");
+    } else {
+        println!("  （自 C4 上线日起积累，不回填历史）");
+    }
+
+    Ok(())
+}
+
 fn cmd_add(code: &str, name: &str, category: &str) -> Result<()> {
     let valid_categories = ["us_stocks", "cn_stocks", "counter_cyclical"];
     if !valid_categories.contains(&category) {
@@ -271,11 +684,14 @@ fn cmd_add(code: &str, name: &str, category: &str) -> Result<()> {
 fn cmd_buy(code: &str, shares: f64, price: f64) -> Result<()> {
     let db = db::Database::open()?;
     let amount = shares * price;
-    db.buy_position(code, shares, price)?;
+    // CLI 无冷静期理由输入：传 None，note 列留空。护栏只在 GUI 呈现，
+    // CLI 行为保持不变。
+    db.buy_position(code, shares, price, None)?;
     println!(
         "✓ 买入 {} {:.2} 份 @ ¥{:.2}，合计 ¥{:.2}",
         code, shares, price, amount
     );
+    app::publish_butler_ledger("buy");
     Ok(())
 }
 
@@ -287,6 +703,7 @@ fn cmd_sell(code: &str, shares: f64, price: f64) -> Result<()> {
         "✓ 卖出 {} {:.2} 份 @ ¥{:.2}，合计 ¥{:.2}",
         code, shares, price, amount
     );
+    app::publish_butler_ledger("sell");
     Ok(())
 }
 
@@ -324,7 +741,6 @@ async fn cmd_sentiment() -> Result<()> {
     let config = AppConfig::load()?;
     println!("正在获取恐贪指数...");
 
-    // 使用配置的 API URL
     let url = &config.api.fear_greed_url;
     let data = sentiment::fetch_fear_greed_data(url).await?;
     let score_f64 = data.score as f64;
@@ -332,7 +748,6 @@ async fn cmd_sentiment() -> Result<()> {
 
     println!("恐贪指数: {} ({})", data.score, zone);
 
-    // 保存快照（含历史数据）
     let db = db::Database::open()?;
     db.save_fear_greed_snapshot(
         score_f64,
@@ -346,52 +761,249 @@ async fn cmd_sentiment() -> Result<()> {
     Ok(())
 }
 
+/// 汇总本月已发生的交易笔数与按现行费率估算的费用。
+///
+/// 卖出费按 30 天持有期估算（实际可能更低或更高），只用于报告量级参考。
+fn month_activity(db: &db::Database, config: &AppConfig) -> Result<report::MonthActivity> {
+    let txs = db.list_transactions(500)?;
+    let now = chrono::Local::now();
+    let prefix = now.format("%Y-%m").to_string();
+    let year_prefix = now.format("%Y").to_string();
+    let mut activity = report::MonthActivity::default();
+    for tx in txs.iter().filter(|t| t.tx_date.starts_with(&prefix)) {
+        activity.trades += 1;
+        let amount = tx.amount.abs();
+        activity.estimated_fees += if tx.tx_type == "buy" {
+            amount * config.costs.buy_rate()
+        } else {
+            amount * config.costs.total_sell_rate(30)
+        };
+    }
+    // 年度交易预算披露：把日频信号压缩为可执行建议，避免逐日跟单突破 10-20 次/年
+    activity.year_trades = txs
+        .iter()
+        .filter(|t| t.tx_date.starts_with(&year_prefix))
+        .count();
+    Ok(activity)
+}
+
 async fn cmd_report(force_decide: bool) -> Result<()> {
+    // 与 `mns today` 同口径的价格时效：report 本身不刷价，直接读库里的 updated_at
+    let db = db::Database::open()?;
+    let age = price_age_days(&db.list_positions()?);
+    cmd_report_inner(force_decide, false, age).await
+}
+
+/// 一键：先刷新价格（失败也继续），再出报告。
+async fn cmd_today(decide: bool, quiet: bool) -> Result<()> {
+    let db = db::Database::open()?;
+    let positions = db.list_positions()?;
+    let mut update_err: Option<String> = None;
+
+    if positions.is_empty() {
+        if !quiet {
+            println!("没有资产，报告将只包含现金。");
+        }
+    } else {
+        if !quiet {
+            println!("正在更新 {} 个资产的价格...", positions.len());
+        }
+        match quote::update_all_prices(&positions).await {
+            Ok(updates) => {
+                if updates.is_empty() {
+                    update_err = Some("未获取到任何资产的最新价格".to_string());
+                }
+                for u in &updates {
+                    if let Err(e) = db.update_price(&u.asset_code, u.new_price) {
+                        update_err = Some(format!("{} 写库失败: {}", u.asset_code, e));
+                    }
+                }
+                if !quiet {
+                    println!("✓ 已更新 {} 个资产价格", updates.len());
+                }
+            }
+            Err(e) => update_err = Some(e.to_string()),
+        }
+    }
+
+    if let Some(err) = &update_err {
+        println!("⚠ 价格更新失败：{}（继续使用本地旧价）", err);
+    }
+
+    let age = price_age_days(&db.list_positions()?);
+    cmd_report_inner(decide, quiet, age).await
+}
+
+/// 本地价格距今最旧的天数（无持仓返回 None）。
+fn price_age_days(positions: &[models::Position]) -> Option<i64> {
+    let now = chrono::Local::now().naive_local();
+    positions
+        .iter()
+        .filter_map(|p| {
+            chrono::NaiveDateTime::parse_from_str(&p.updated_at, "%Y-%m-%d %H:%M:%S")
+                .ok()
+                .map(|dt| (now - dt).num_days().max(0))
+        })
+        .max()
+}
+
+/// 降级快照的可用期（天）。与 `signal_smooth_days = 7` 同语义：一周内的
+/// 恐贪分数对月度级调仓决策仍具代表性；超过即视为失效数据，不得驱动决策。
+const DEGRADED_SNAPSHOT_MAX_AGE_DAYS: i64 = 7;
+
+async fn cmd_report_inner(
+    force_decide: bool,
+    quiet: bool,
+    price_age_days: Option<i64>,
+) -> Result<()> {
     let config = AppConfig::load()?;
     let db = db::Database::open()?;
 
-    println!("正在获取恐贪指数...");
+    if !quiet {
+        println!("正在获取恐贪指数...");
+    }
 
-    // 使用配置的 API URL
+    // 使用配置的 API URL；获取失败时降级到本地最新快照（W4）：
+    // CNN 418 反爬是文档已知的常态风险，不能让整个报告随之失败——
+    // 最需要看报告的日子往往正是数据源最不稳定的日子。
     let url = &config.api.fear_greed_url;
-    let data = sentiment::fetch_fear_greed_data(url).await?;
+    let today = chrono::Local::now().date_naive();
+    // 降级状态：(快照距今天数, 快照日期)。None = 数据新鲜。
+    let mut degraded: Option<(i64, chrono::NaiveDate)> = None;
+    let data = match sentiment::fetch_fear_greed_data(url).await {
+        Ok(d) => d,
+        Err(err) => {
+            let snap = db.latest_fear_greed_snapshot()?.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "恐贪指数获取失败（{}），且本地无历史快照可回退——\
+                         请检查网络后重试",
+                    err
+                )
+            })?;
+            degraded = Some(((today - snap.date).num_days(), snap.date));
+            sentiment::FearGreedData {
+                score: snap.score.round().clamp(0.0, 100.0) as u8,
+                previous_close: snap.previous_close,
+                previous_1_week: snap.previous_1_week,
+                previous_1_month: snap.previous_1_month,
+                previous_1_year: snap.previous_1_year,
+            }
+        }
+    };
+    // W4 分级降级（7 天分界，产品 2026-11-08 拍板）：
+    // - 快照年龄 ≤ 7 天：数据仍有代表性，决策流照常——决策日照常出决策版
+    //   （顶部带警告）；--decide 亦允许；
+    // - 快照年龄 > 7 天：数据失效，强制只出观察版；--decide 拒绝执行并明确
+    //   报错——一个月前的恐贪分数不该驱动真实调仓。
+    let snapshot_expired = degraded
+        .map(|(age, _)| age > DEGRADED_SNAPSHOT_MAX_AGE_DAYS)
+        .unwrap_or(false);
+    if force_decide && snapshot_expired {
+        let (age, snap_date) = degraded.expect("snapshot_expired 蕴含 degraded 为 Some");
+        anyhow::bail!(
+            "恐贪指数获取失败，且本地快照已过期（{} 的数据，距今 {} 天 > {} 天上限）：\
+             --decide 已拒绝，失效数据不驱动买卖建议。\
+             请先修复网络后重跑；不带 --decide 仍会输出观察报告",
+            snap_date.format("%Y-%m-%d"),
+            age,
+            DEGRADED_SNAPSHOT_MAX_AGE_DAYS
+        );
+    }
     let today_score = data.score as f64;
     let today_zone = config.sentiment_zone(today_score);
-
-    // 保存快照（含历史数据）——先落库，再从本地表读历史做平滑
-    db.save_fear_greed_snapshot(
-        today_score,
-        today_zone,
-        data.previous_close,
-        data.previous_1_week,
-        data.previous_1_month,
-        data.previous_1_year,
-    )?;
+    if degraded.is_none() {
+        // 只在拿到新鲜数据时落库；降级数据若落在今天之前的日期，
+        // 写入会把旧数据误标为今天，污染历史
+        db.save_fear_greed_snapshot(
+            today_score,
+            today_zone,
+            data.previous_close,
+            data.previous_1_week,
+            data.previous_1_month,
+            data.previous_1_year,
+        )?;
+    }
 
     // 决策信号：平滑 + 区间确认 + 决策日过滤（详见 src/signal.rs）；
     // 当日原始值仅展示，不驱动仓位，避免周级噪声引起操作干扰
-    let today = chrono::Local::now().date_naive();
-    let history = db.recent_fear_greed_scores(90)?;
-    let signal = signal::compute(&config, today_score, &history, today);
+    let mut history = db.recent_fear_greed_scores(90)?;
+    if degraded.is_some() {
+        // 降级时最新快照将作为"今天"的替身传入 compute；
+        // 先从历史里摘出，避免同一天被计两次
+        history.pop();
+    }
+    let mut signal = signal::compute(&config, today_score, &history, today);
 
-    println!(
-        "恐贪指数: {} ({}) | 决策分数: {} ({})",
-        data.score, today_zone, signal.effective_score, signal.effective_zone
-    );
-    println!("信号说明: {}", signal.note);
-    println!("今日报告类型: {} 平滑 (样本 {}/{})", signal.report_kind, signal.samples_used, config.rebalance.signal_smooth_days);
+    // 降级说明：按快照年龄分级措辞，写进信号说明与报告横幅
+    let degraded_banner = degraded.map(|(age, snap_date)| {
+        let snap_note = if snapshot_expired {
+            format!(
+                "恐贪指数获取失败，本地快照已过期（{} 天前，{} 的数据，超过 {} 天可用期）；\
+                 今日强制只出观察报告，不产生买卖建议；--decide 在数据过期时不可用，\
+                 请先修复网络后重跑",
+                age,
+                snap_date.format("%Y-%m-%d"),
+                DEGRADED_SNAPSHOT_MAX_AGE_DAYS
+            )
+        } else {
+            format!(
+                "恐贪指数获取失败，已回退本地快照（{} 天前，{} 的数据，在 {} 天可用期内）；\
+                 决策流程照常，请留意情绪数据滞后",
+                age,
+                snap_date.format("%Y-%m-%d"),
+                DEGRADED_SNAPSHOT_MAX_AGE_DAYS
+            )
+        };
+        signal.note.push_str(&format!("；{}", snap_note));
+        snap_note
+    });
+
+    // 控制台与报告体同口径：--decide 强制决策时明确标注，
+    // 避免控制台"信号说明"仍写'只出观察报告'而随后却出了决策报告
+    let forced_decide = force_decide && !signal.decision_day;
+    let display_note = if forced_decide {
+        format!("{}（--decide 强制决策）", signal.note)
+    } else {
+        signal.note.clone()
+    };
+    if !quiet {
+        println!(
+            "恐贪指数: {} ({}) | 决策分数: {} ({})",
+            data.score, today_zone, signal.effective_score, signal.effective_zone
+        );
+        println!("信号说明: {}", display_note);
+        println!(
+            "今日报告类型: {} 平滑 (样本 {}/{})",
+            signal.report_kind, signal.samples_used, config.rebalance.signal_smooth_days
+        );
+    }
 
     let cash = db.get_cash_balance()?;
     let positions = db.list_positions()?;
-    let decide_today = signal.decision_day || force_decide;
+
+    // C3 每日总资产快照：当日终态（同日重跑覆盖），实际回撤/收益曲线的数据源。
+    // fear_score 记当日决策分数（降级时即降级所用的分数）；字段与账户概览同口径。
+    let holdings_value: f64 = positions
+        .iter()
+        .map(|p| p.market_value_or_cost())
+        .sum::<f64>()
+        + 0.0;
+    db.upsert_portfolio_snapshot(
+        today,
+        cash,
+        holdings_value,
+        cash + holdings_value,
+        Some(signal.effective_score),
+    )?;
+    let tracking_since = db.portfolio_tracking_since()?;
+
+    // 快照过期：无论是否决策日，一律观察版（force_decide 组合已在上方被拒绝）；
+    // 其余情况（新鲜数据，或 ≤7 天的可用降级）走正常决策流
+    let decide_today = !snapshot_expired && (signal.decision_day || force_decide);
 
     let report = if decide_today {
         // 策略计算：目标仓位 + 偏离带（与回测引擎同源），用决策分数而非当日值
-        let decide_note = if force_decide && !signal.decision_day {
-            format!("{}（--decide 强制决策）", signal.note)
-        } else {
-            signal.note.clone()
-        };
+        let decide_note = display_note;
         let risk_warnings =
             strategy::check_risk_warnings(&config, signal.effective_score, &positions);
         let plan = strategy::calculate_rebalance_plan(
@@ -401,6 +1013,7 @@ async fn cmd_report(force_decide: bool) -> Result<()> {
             &positions,
             today,
         );
+        let activity = month_activity(&db, &config)?;
 
         report::generate_report(
             &config,
@@ -417,15 +1030,182 @@ async fn cmd_report(force_decide: bool) -> Result<()> {
             &positions,
             &plan,
             &risk_warnings,
+            &activity,
+            price_age_days,
+            tracking_since,
         )?
     } else {
         // 非决策日：只出观察报告，不给买卖建议
-        report::generate_observation_report(&config, &signal, cash, &positions)?
+        report::generate_observation_report(
+            &config,
+            &signal,
+            cash,
+            &positions,
+            price_age_days,
+            tracking_since,
+        )?
+    };
+
+    // 降级横幅置顶：陈旧数据警告必须在报告第一眼可见的位置
+    let report = match &degraded_banner {
+        Some(note) => format!("⚠ {}\n\n{}", note, report),
+        None => report,
     };
 
     let filepath = report::save_report(&config, &report)?;
     println!("{}", report);
     println!("\n报告已保存至: {}", filepath);
+    Ok(())
+}
+
+fn cmd_plan(monthly_arg: Option<f64>) -> Result<()> {
+    let config = AppConfig::load()?;
+    let db = db::Database::open()?;
+
+    let monthly = monthly_arg.unwrap_or(config.cashflow.monthly);
+    if monthly <= 0.0 {
+        anyhow::bail!(
+            "未设置月投入金额：用 `mns plan --monthly 3000` 或 `mns config cashflow.monthly 3000` 设置"
+        );
+    }
+
+    let history = db.recent_fear_greed_scores(90)?;
+    let latest = history
+        .last()
+        .map(|(_, s)| *s)
+        .ok_or_else(|| anyhow::anyhow!("本地没有恐贪快照，请先运行一次 `mns report`"))?;
+    let today = chrono::Local::now().date_naive();
+    let signal = signal::compute(&config, latest, &history, today);
+    let score = signal.effective_score;
+
+    let cash = db.get_cash_balance()?;
+    let positions = db.list_positions()?;
+    let plan = strategy::calculate_monthly_plan(&config, score, cash, &positions, monthly);
+
+    println!("=================================================================");
+    println!("   定投计划：每月 ¥{:.0}（只买不卖）", monthly);
+    println!("=================================================================");
+    println!();
+    // 与报告同口径：今日档目标 + 中性档目标并排，避免读者把 77% 当成今天的目标
+    println!(
+        "风险档位: {} | 决策分数 {:.1} | 今日{}档目标 {:.0}%（中性档 {:.0}%）",
+        config.profile_label(),
+        score,
+        signal.effective_zone,
+        plan.target_risk_weight,
+        config.effective_neutral_weight()
+    );
+    println!("当前与偏离按含本月新钱的总资产计");
+    println!();
+
+    let mut table = Table::new();
+    table
+        .load_preset(UTF8_FULL)
+        .apply_modifier(UTF8_ROUND_CORNERS);
+    table.set_header(vec![
+        Cell::new("腿"),
+        Cell::new("目标权重"),
+        Cell::new("当前权重"),
+        Cell::new("偏离"),
+        Cell::new("本月买入"),
+    ]);
+    for leg in &plan.legs {
+        table.add_row(vec![
+            Cell::new(&leg.category_cn),
+            Cell::new(format!("{:.0}%", leg.target_weight)),
+            Cell::new(format!("{:.0}%", leg.current_weight)),
+            Cell::new(format!("{:+.1}pp", leg.drift_pp)),
+            Cell::new(format!("¥{:.0}", leg.amount)),
+        ]);
+    }
+    table.add_row(vec![
+        Cell::new("合计"),
+        Cell::new(""),
+        Cell::new(""),
+        Cell::new(""),
+        Cell::new(format!("¥{:.0}", plan.total_buy)),
+    ]);
+    println!("{}", table);
+    println!();
+
+    // 「合计」只含可执行金额：缺标的的腿已被引擎清零（NO_INSTRUMENT_REASON），
+    // 缺口必须如实说明，否则用户会以为这 ¥500 全能按表投出去。
+    if plan.total_buy + 0.01 < monthly {
+        println!(
+            "可执行 ¥{:.0} / 月投入 ¥{:.0}：缺口 ¥{:.0} 留在现金，补齐标的后继续。",
+            plan.total_buy,
+            monthly,
+            monthly - plan.total_buy
+        );
+        println!();
+    }
+
+    if plan.legs.iter().all(|l| l.items.is_empty()) {
+        println!("持仓池为空，先用 `mns add <代码> <名称> <类别>` 添加标的。");
+        return Ok(());
+    }
+
+    println!("标的分配:");
+    for leg in &plan.legs {
+        if leg.items.is_empty() {
+            // 原来的静默跳过让「买入 ¥101」下面一条明细都没有，用户只能猜。
+            if leg.hold_reason.as_deref() == Some(strategy::NO_INSTRUMENT_REASON) {
+                println!(
+                    "  {}：{}{}",
+                    leg.category_cn,
+                    strategy::NO_INSTRUMENT_REASON,
+                    report::NO_INSTRUMENT_ACTION_CLI
+                );
+            }
+            continue;
+        }
+        println!("  {}（¥{:.0}）", leg.category_cn, leg.amount);
+        for item in &leg.items {
+            println!(
+                "    {} {}  ¥{:.0}",
+                item.asset_code, item.asset_name, item.amount
+            );
+        }
+    }
+
+    let fees = plan.estimated_fees(&config.costs);
+    println!();
+    println!(
+        "合计 ¥{:.0}（费用前）| 预计申购费约 ¥{:.0}（按现行费率估算）",
+        plan.total_buy, fees
+    );
+    println!("提示: 执行后用 `mns buy <代码> <份额> <价格>` 记录，未买完的钱留在现金里下月继续。");
+    println!("定投不产生收益 alpha，提升的是储蓄率与执行纪律。");
+    guardrail::print_advice(&config, score);
+    Ok(())
+}
+
+/// 买入冷静期：只读当前情绪状态，给出二次确认提示，不改动任何仓位。
+fn cmd_guard() -> Result<()> {
+    let config = AppConfig::load()?;
+    let db = db::Database::open()?;
+    let history = db.recent_fear_greed_scores(90)?;
+    let latest = history
+        .last()
+        .map(|(_, s)| *s)
+        .ok_or_else(|| anyhow::anyhow!("本地没有恐贪快照，请先运行一次 `mns report`"))?;
+    let today = chrono::Local::now().date_naive();
+    let signal = signal::compute(&config, latest, &history, today);
+
+    println!("=================================================================");
+    println!("   买入冷静期（流程约束，非择时信号）");
+    println!("=================================================================");
+    println!();
+    println!(
+        "最新恐贪快照 {:.1} | 有效决策分数 {:.1} | 过热阈值 {:.0} | 分区 {}",
+        latest,
+        signal.effective_score,
+        config.guardrail.hot_threshold,
+        config.sentiment_zone(signal.effective_score)
+    );
+    guardrail::print_advice(&config, signal.effective_score);
+    println!();
+    println!("执行买入时把理由记进流水（`mns history` 可复盘），本工具不替你做决定。");
     Ok(())
 }
 
@@ -442,7 +1222,7 @@ fn cmd_history(limit: i64) -> Result<()> {
     table
         .load_preset(UTF8_FULL)
         .apply_modifier(UTF8_ROUND_CORNERS);
-    table.set_header(vec!["日期", "类型", "代码", "份额", "价格", "金额"]);
+    table.set_header(vec!["日期", "类型", "代码", "份额", "价格", "金额", "备注"]);
 
     for tx in &txs {
         let type_label = if tx.tx_type == "buy" {
@@ -457,6 +1237,9 @@ fn cmd_history(limit: i64) -> Result<()> {
             Cell::new(format!("{:.2}", tx.shares)),
             Cell::new(format!("{:.2}", tx.price)),
             Cell::new(format!("¥{:.2}", tx.amount)),
+            // 备注只由 GUI 冷静期护栏写入（计划外冷静：/过热冷静：），
+            // 空备注显示破折号，避免整列留白看起来像数据缺失。
+            Cell::new(tx.note.as_deref().unwrap_or("—")),
         ]);
     }
 
@@ -464,12 +1247,298 @@ fn cmd_history(limit: i64) -> Result<()> {
     Ok(())
 }
 
-fn cmd_backtest(config_path: Option<String>, compare: Option<String>) -> Result<()> {
+fn load_audit_config(path: Option<String>) -> Result<AppConfig> {
+    match path {
+        Some(p) => AppConfig::load_from_path(&p),
+        None => AppConfig::load(),
+    }
+}
+
+/// 默认 `mns backtest`：完整实盘审计链路。
+fn cmd_backtest_audit(config_path: Option<String>) -> Result<()> {
+    cmd_backtest_validate_full(config_path, None)
+}
+
+/// 账户镜像：严格执行策略 vs 数据库真实交易流水。
+fn cmd_backtest_mirror(config_path: Option<String>) -> Result<()> {
+    let config = load_audit_config(config_path)?;
+    let live = live_data::LiveDataset::load(&config)?;
+    let long = live_data::LongDataset::load(&config)?;
+    audit::print_data_banner(&config, &live, &long);
+    run_mirror(&config, &live)
+}
+
+fn run_mirror(config: &AppConfig, live: &live_data::LiveDataset) -> Result<()> {
+    let entry = chrono::NaiveDate::parse_from_str(&config.backtest.entry_date, "%Y-%m-%d")
+        .context("backtest.entry_date 解析失败")?;
+    let start_idx = live.days.partition_point(|d| d.date < entry);
+    if start_idx >= live.days.len() {
+        anyhow::bail!("实盘数据集未覆盖入场日 {}", entry);
+    }
+    let bars = live.to_bars(start_idx);
+    let sig = audit::build_signal_series(config, &bars.bars);
+    let mut opt = audit::AuditOptions::spanning("严格执行策略", &bars, config);
+    opt.initial_cash = config.backtest.initial_cash;
+    let strict = audit::run_audit(config, &bars, &sig, &opt)?;
+    let db = db::Database::open()?;
+    let actual = audit::run_actual(config, &bars, &db)?;
+    audit::print_mirror(&strict, &actual, config);
+    Ok(())
+}
+
+/// 重建两层日频数据集。
+fn cmd_backtest_update_data() -> Result<()> {
+    let config = load_audit_config(None)?;
+    println!("正在重建实盘与长周期日频数据集（需要网络与 Python 3）...");
+    let text = live_data::LiveDataset::update_all(&config)?;
+    println!("{text}");
+    let live = live_data::LiveDataset::load(&config)?;
+    let long = live_data::LongDataset::load(&config)?;
+    if let Ok(f) = live.freshness(config.backtest.freshness_sla_days) {
+        println!("实盘层  {}", f.banner());
+    }
+    if let Ok(f) = long.freshness(config.backtest.freshness_sla_days) {
+        println!("长周期层 {}", f.banner());
+    }
+    if let Ok(hs) = live_data::LongDataset::load_named(&config, "hs300") {
+        if let Ok(f) = hs.freshness(config.backtest.freshness_sla_days) {
+            println!("沪深300 实验 {}", f.banner());
+        }
+    }
+    Ok(())
+}
+
+/// 完整有效性检验 + 牛熊分段 + 多折 walk-forward + holdout + 账户镜像。
+fn cmd_backtest_validate_full(
+    config_path: Option<String>,
+    iterations: Option<usize>,
+) -> Result<()> {
+    let mut config = load_audit_config(config_path)?;
+    if let Some(n) = iterations {
+        config.backtest.permutation_iterations = n;
+    }
+    let live = live_data::LiveDataset::load(&config)?;
+    let long = live_data::LongDataset::load(&config)?;
+    audit::print_data_banner(&config, &live, &long);
+
+    // ── 长周期代理层：穿越牛熊的策略有效性 ──
+    let long_bars = long.to_bars();
+    let sig = audit::build_signal_series(&config, &long_bars.bars);
+    let mut opt = audit::AuditOptions::spanning("情绪信号（实盘同源）", &long_bars, &config);
+    // 长周期对照统一本金，便于与买入持有同尺度比较（实盘镜像仍用真实 1 万本金）
+    opt.initial_cash = 100_000.0;
+    println!(
+        "\n  长周期层统一本金 ¥100,000（仅用于相对比较）；账户镜像使用真实本金 ¥{:.0}",
+        config.backtest.initial_cash
+    );
+
+    let suite = audit::run_validation_suite(&config, &long_bars, &sig, &opt)?;
+    audit::print_validation_suite(&suite, &config);
+
+    // holdout：末尾连续 36 个月，与主序列共用同一复利净值，不再各自归一化
+    let end = long_bars.bars.len() - 1;
+    let hold_from = long_bars.bars[end].date - chrono::Duration::days(365 * 3);
+    let hs = long_bars.bars.partition_point(|b| b.date < hold_from);
+    let mut ho = opt.clone();
+    ho.start_idx = hs;
+    ho.end_idx = end;
+    ho.name = "最近 36 月 holdout".to_string();
+    let hold_real = audit::run_audit(&config, &long_bars, &sig, &ho)?;
+    let mut ho_bh = ho.clone();
+    ho_bh.name = "holdout 买入持有".to_string();
+    ho_bh.variant = audit::SignalVariant::Constant(1.0);
+    ho_bh.buy_and_hold = true;
+    let hold_bh = audit::run_audit(&config, &long_bars, &sig, &ho_bh)?;
+    audit::print_result_table(
+        &[&hold_real, &hold_bh],
+        "holdout ≥36 月（连续复利，代理层）",
+    );
+
+    let regimes = long.meta.regimes.clone();
+    if !regimes.is_empty() {
+        let rows = audit::run_regimes(&config, &long_bars, &sig, &opt, &regimes);
+        audit::print_regimes(&rows);
+    }
+    let folds = audit::run_walk_forward(&config, &long_bars, &sig, &opt);
+    if !folds.is_empty() {
+        audit::print_folds(&folds, &config);
+    }
+
+    // ── 实盘层：账户镜像 ──
+    run_mirror(&config, &live)?;
+
+    println!("\n═══ 边界声明 ═══════════════════════════════════════════════════════");
+    for c in &long_bars.caveats {
+        println!("  · {c}");
+    }
+    println!("  · 本报告为工程与方法验证，不构成投资建议。");
+    Ok(())
+}
+
+/// 因果性本地逆向分值：只用 t 及之前的收盘价算 200 日均线偏离。
+/// 分数语义与 FGI 一致（低分 = 超跌/恐慌 → 加仓；高分 = 超涨/贪婪 → 减仓）。
+/// 替换输入后仍走 `signal::compute` 的同一套平滑/确认/决策逻辑，
+/// 因此与 FGI 组的差异只来自分值本身，不来自执行口径。
+fn local_reversal_scores(bars: &[live_data::Bar], window: usize) -> Vec<f64> {
+    let mut out = Vec::with_capacity(bars.len());
+    let mut sum = 0.0_f64;
+    for i in 0..bars.len() {
+        let p = bars[i].prices[0];
+        sum += p;
+        if i >= window {
+            sum -= bars[i - window].prices[0];
+        }
+        let count = (i + 1).min(window);
+        let ma = sum / count as f64;
+        let dev = p / ma - 1.0;
+        out.push((50.0 + dev * 200.0).clamp(0.0, 100.0));
+    }
+    out
+}
+
+/// 单资产对照实验：同一套引擎、同一套信号/成本/执行/回撤口径，
+/// 检验 MNS 逆向择时框架放到单一宽基（默认沪深300）上的效果。
+/// 额外加一组 A 股本地信号，用来区分「FGI 这个输入不合适」与「框架本身无效」。
+fn cmd_backtest_asset(config_path: Option<String>, dataset: &str) -> Result<()> {
+    let mut config = load_audit_config(config_path)?;
+    let ds = live_data::LongDataset::load_named(&config, dataset)?;
+    if ds.days.is_empty() {
+        anyhow::bail!("实验数据集为空: {dataset}");
+    }
+    // 单资产：把三腿权重压到第一腿，严格等价于「标的 × 仓位 + 现金」
+    if ds.meta.single_asset {
+        config.allocation.us_stocks = 1.0;
+        config.allocation.cn_stocks = 0.0;
+        config.allocation.counter_cyclical = 0.0;
+    }
+    let bars = ds.to_bars();
+
+    println!("\n═══ 单资产对照实验：{dataset} ══════════════════════════════════════════");
+    if let Ok(f) = ds.freshness(config.backtest.freshness_sla_days) {
+        println!("  数据 {}", f.banner());
+    }
+    println!(
+        "  区间 {} ~ {}，{} 个交易日",
+        bars.bars
+            .first()
+            .map(|b| b.date.to_string())
+            .unwrap_or_default(),
+        bars.bars
+            .last()
+            .map(|b| b.date.to_string())
+            .unwrap_or_default(),
+        bars.bars.len()
+    );
+    println!(
+        "  标的 {}；通道 场内 ETF T+1；本金 ¥100,000，无外部注资",
+        bars.label
+    );
+    println!("  口径 与 `mns backtest` 完全一致：7 天平滑 + 3 天确认 + 周频决策、");
+    println!("       T+1 执行、同一成本模型、同一日频净值与回撤口径");
+    println!("  ⚠ 单资产对照实验，结论不可迁移到三资产实盘配置；不构成投资建议");
+
+    let mut opt = audit::AuditOptions::spanning("情绪信号(FGI)", &bars, &config);
+    opt.initial_cash = 100_000.0;
+
+    println!("\n── A. 原策略：CNN 恐贪指数 FGI ──────────────────────────────────────");
+    let sig = audit::build_signal_series(&config, &bars.bars);
+    let suite = audit::run_validation_suite(&config, &bars, &sig, &opt)?;
+    audit::print_validation_suite(&suite, &config);
+
+    println!("\n── B. 仅替换输入信号：沪深300 自身 200 日均线偏离（逆向） ──────────────");
+    println!("   平滑/确认/决策日/成本/执行与 A 组完全相同，差异只来自分值本身");
+    let local_raw = local_reversal_scores(&bars.bars, 200);
+    let local_sig = audit::build_signal_series_with_raw(&config, &bars.bars, &local_raw);
+    let mut local_opt = opt.clone();
+    local_opt.name = "本地趋势逆向信号".to_string();
+    let local_suite = audit::run_validation_suite(&config, &bars, &local_sig, &local_opt)?;
+    audit::print_validation_suite(&local_suite, &config);
+
+    // holdout：末尾连续 36 个月，与主序列共用同一复利净值
+    let end = bars.bars.len() - 1;
+    let hold_from = bars.bars[end].date - chrono::Duration::days(365 * 3);
+    let hs = bars.bars.partition_point(|b| b.date < hold_from);
+    let mut ho = opt.clone();
+    ho.start_idx = hs;
+    ho.end_idx = end;
+    ho.name = "最近 36 月 holdout".to_string();
+    let hold_real = audit::run_audit(&config, &bars, &sig, &ho)?;
+    let mut ho_bh = ho.clone();
+    ho_bh.name = "holdout 买入持有".to_string();
+    ho_bh.variant = audit::SignalVariant::Constant(1.0);
+    ho_bh.buy_and_hold = true;
+    let hold_bh = audit::run_audit(&config, &bars, &sig, &ho_bh)?;
+    audit::print_result_table(&[&hold_real, &hold_bh], "holdout ≥36 月（连续复利）");
+
+    if !ds.meta.regimes.is_empty() {
+        println!("  分段按 A 股市场共识日历划定（非算法识别），各段买入持有涨跌见下方诊断");
+        let rows = audit::run_regimes(&config, &bars, &sig, &opt, &ds.meta.regimes);
+        audit::print_regimes(&rows);
+    }
+
+    println!("\n═══ 数据诊断 ═══════════════════════════════════════════════════════");
+    let num = |k: &str| ds.meta.diagnostics.get(k).and_then(|v| v.as_f64());
+    if let (Some(tot), Some(ann), Some(dd)) = (
+        num("price_total_return_pct"),
+        num("price_annualized_pct"),
+        num("price_max_drawdown_pct"),
+    ) {
+        println!("  标的全期 {tot:+.2}% / 年化 {ann:+.2}% / 日频最大回撤 {dd:.2}%");
+    }
+    if let (Some(c), Some(n)) = (
+        num("fgi_vs_forward_20d_corr"),
+        num("fgi_vs_forward_20d_pairs"),
+    ) {
+        println!("  FGI 与 A 股未来 20 日收益相关系数 {c:.4}（n={:.0}）", n);
+    }
+    if let Some(obj) = ds
+        .meta
+        .diagnostics
+        .get("forward_20d_return_by_fgi_bucket")
+        .and_then(|v| v.as_object())
+    {
+        println!("  各 FGI 分档的未来 20 日平均收益：");
+        for k in ["<20", "20-40", "40-55", "55-75", ">=75"] {
+            if let Some(v) = obj.get(k) {
+                let avg = v
+                    .get("avg_fwd_20d_pct")
+                    .and_then(|x| x.as_f64())
+                    .unwrap_or(f64::NAN);
+                let n = v.get("samples").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                println!("    {k:>6}  n={n:>4.0}  {avg:+.3}%");
+            }
+        }
+    }
+    if let Some(arr) = ds.meta.regime_buy_hold_check.as_array() {
+        println!("  各牛熊段买入持有：");
+        for v in arr {
+            let name = v.get("name").and_then(|x| x.as_str()).unwrap_or("");
+            let r = v
+                .get("buy_hold_pct")
+                .and_then(|x| x.as_f64())
+                .unwrap_or(f64::NAN);
+            println!("    {name:<24} {r:+7.2}%");
+        }
+    }
+
+    println!("\n═══ 边界声明 ═══════════════════════════════════════════════════════");
+    for c in &bars.caveats {
+        println!("  · {c}");
+    }
+    println!("  · 本报告为工程与方法验证，不构成投资建议。");
+    Ok(())
+}
+
+fn cmd_backtest_legacy(config_path: Option<String>, compare: Option<String>) -> Result<()> {
     use backtest::{BacktestConfig, Engine, SignalConfig, print_comparison, print_report};
 
     println!("=================================================================");
-    println!("   MNS 逆向投资策略回测");
+    println!("   MNS 逆向投资策略回测【已降级：长周期代理演示】");
     println!("=================================================================");
+    println!("⚠️  本命令使用 2016-01~2025-04 的月频代理数据（270042/510880/518880），");
+    println!("    信号为 3 月平滑 + 月末决策，与实盘 7 天平滑 + 日频决策不是同一策略；");
+    println!("    假设 10 万起步 + 每年 5 万注资，与真实账户（1 万、无后续注资）不符。");
+    println!("    结果仅用于长周期参考，不得用于实盘决策。实盘请用 `mns backtest`。");
     println!();
 
     let rows = backtest::load_main();
@@ -508,7 +1577,13 @@ fn cmd_backtest(config_path: Option<String>, compare: Option<String>) -> Result<
             results.push(r);
         }
         let base = AppConfig::load()?;
-        results.push(backtest::run(&base, &bt_config, &signal, Engine::BuyHold, &rows));
+        results.push(backtest::run(
+            &base,
+            &bt_config,
+            &signal,
+            Engine::BuyHold,
+            &rows,
+        ));
         for r in &results {
             print_report(r);
         }
@@ -546,7 +1621,7 @@ fn cmd_backtest(config_path: Option<String>, compare: Option<String>) -> Result<
     let mut senti = backtest::run(&config, &bt_config, &signal, Engine::TargetWeight, &rows);
     senti.name = "目标仓位(情绪锚)".to_string();
     results.push(senti);
-    for e in [Engine::Legacy, Engine::BuyHoldRebalanced, Engine::BuyHold] {
+    for e in [Engine::BuyHoldRebalanced, Engine::BuyHold] {
         results.push(backtest::run(&config, &bt_config, &signal, e, &rows));
     }
 
@@ -554,6 +1629,46 @@ fn cmd_backtest(config_path: Option<String>, compare: Option<String>) -> Result<
         print_report(r);
     }
     print_comparison(&results);
+
+    // 风险档位三档并列 × 阶梯/线性过渡：同一数据/成本/带宽
+    let mut profile_results = Vec::new();
+    for p in config::RiskProfile::ALL {
+        for (mode, mode_label) in [
+            (config::WeightMode::Step, "阶梯"),
+            (config::WeightMode::Linear, "线性"),
+        ] {
+            let mut c = config.clone();
+            c.apply_profile(p);
+            c.target_weight.mode = mode;
+            let mut r = backtest::run(&c, &bt_config, &signal, Engine::TargetWeight, &rows);
+            r.name = format!(
+                "{}·{}（中性 {:.0}%）",
+                p.label(),
+                mode_label,
+                c.effective_neutral_weight()
+            );
+            profile_results.push(r);
+        }
+    }
+    profile_results.push(backtest::run(
+        &config,
+        &bt_config,
+        &signal,
+        Engine::BuyHold,
+        &rows,
+    ));
+    backtest::print_profile_comparison(&profile_results);
+
+    // 定投频率：同样的年投入，年频 vs 月频
+    let mut annual_bt = bt_config.clone();
+    annual_bt.inflow_freq = backtest::InflowFreq::Annual;
+    let mut annual = backtest::run(&config, &annual_bt, &signal, Engine::TargetWeight, &rows);
+    annual.name = "年频注资（每年3月后）".to_string();
+    let mut monthly_bt = bt_config.clone();
+    monthly_bt.inflow_freq = backtest::InflowFreq::Monthly;
+    let mut monthly = backtest::run(&config, &monthly_bt, &signal, Engine::TargetWeight, &rows);
+    monthly.name = "月频定投（年额/12）".to_string();
+    backtest::print_inflow_comparison(&[annual, monthly]);
 
     println!("提示: 运行 `mns backtest validate` 查看样本外验证与收益分布。");
     println!();
@@ -568,11 +1683,15 @@ fn cmd_backtest(config_path: Option<String>, compare: Option<String>) -> Result<
 /// 若数据集不覆盖该年份则返回 None。
 fn year_window_stats(r: &backtest::BacktestResult, year: i32) -> Option<(f64, f64)> {
     use chrono::Datelike;
-    let months: Vec<&backtest::Monthly> = r.monthly.iter().filter(|m| m.date.year() == year).collect();
+    let months: Vec<&backtest::Monthly> =
+        r.monthly.iter().filter(|m| m.date.year() == year).collect();
     if months.is_empty() {
         return None;
     }
-    let compounded = months.iter().fold(1.0_f64, |acc, m| acc * (1.0 + m.period_return)) - 1.0;
+    let compounded = months
+        .iter()
+        .fold(1.0_f64, |acc, m| acc * (1.0 + m.period_return))
+        - 1.0;
     let mut peak = months[0].total_value;
     let mut max_dd = 0.0_f64;
     for m in &months {
@@ -603,6 +1722,15 @@ fn cmd_backtest_validate(iterations: usize, block: usize) -> Result<()> {
     println!("   样本外验证");
     println!("=================================================================");
     println!();
+
+    if config.profile.core_blend > 0.0 {
+        println!(
+            "[INFO] 风险档位 {} 已启用（core_blend {:.1}）：调参网格只缩放卫星曲线，档位收缩保持不变。",
+            config.profile_label(),
+            config.profile.core_blend
+        );
+        println!();
+    }
 
     // ── 1) walk-forward：前 60% 调参，后 40% 验证 ──
     let split = rows.len() * 60 / 100;
@@ -648,7 +1776,13 @@ fn cmd_backtest_validate(iterations: usize, block: usize) -> Result<()> {
     table
         .load_preset(UTF8_FULL)
         .apply_modifier(UTF8_ROUND_CORNERS)
-        .set_header(vec!["仓位缩放", "偏离带", "样本内年化", "样本内回撤", "Calmar"]);
+        .set_header(vec![
+            "仓位缩放",
+            "偏离带",
+            "样本内年化",
+            "样本内回撤",
+            "Calmar",
+        ]);
     for (scale, band, xirr, dd, calmar) in &grid {
         table.add_row(vec![
             Cell::new(format!("{:.2}x", scale)),
@@ -672,7 +1806,8 @@ fn cmd_backtest_validate(iterations: usize, block: usize) -> Result<()> {
     tuned.target_weight.fear = (config.target_weight.fear * best_scale).min(100.0);
     tuned.target_weight.neutral = (config.target_weight.neutral * best_scale).min(100.0);
     tuned.target_weight.greed = (config.target_weight.greed * best_scale).min(100.0);
-    tuned.target_weight.extreme_greed = (config.target_weight.extreme_greed * best_scale).min(100.0);
+    tuned.target_weight.extreme_greed =
+        (config.target_weight.extreme_greed * best_scale).min(100.0);
     tuned.rebalance.band_pp = best_band;
 
     let oos_tuned = backtest::run(&tuned, &bt_oos, &signal, Engine::TargetWeight, oos);
@@ -710,23 +1845,34 @@ fn cmd_backtest_validate(iterations: usize, block: usize) -> Result<()> {
     }
 
     // ── 2) 分块 bootstrap：给出分布而非单点 ──
-    println!("
-【Bootstrap 分布】{} 次重采样, 分块 {} 个月", iterations, block);
+    println!(
+        "
+【Bootstrap 分布】{} 次重采样, 分块 {} 个月",
+        iterations, block
+    );
     let bt_full = BacktestConfig::spanning(&rows, 100_000.0, 50_000.0);
     let mut t3 = Table::new();
     t3.load_preset(UTF8_FULL)
         .apply_modifier(UTF8_ROUND_CORNERS)
         .set_header(vec![
-            "策略", "年化 P5", "年化 P50", "年化 P95", "回撤 P50", "回撤 P95",
+            "策略",
+            "年化 P5",
+            "年化 P50",
+            "年化 P95",
+            "回撤 P50",
+            "回撤 P95",
         ]);
     for (label, sc, engine) in [
-        ("目标仓位(趋势锚)", SignalConfig::trend_tilt(), Engine::TargetWeight),
+        (
+            "目标仓位(趋势锚)",
+            SignalConfig::trend_tilt(),
+            Engine::TargetWeight,
+        ),
         ("目标仓位(情绪锚)", signal, Engine::TargetWeight),
         ("买入持有", signal, Engine::BuyHold),
     ] {
         let r = backtest::run(&config, &bt_full, &sc, engine, &rows);
-        let samples =
-            metrics::block_bootstrap(&r.returns(), block, iterations, 12.0, 20260731);
+        let samples = metrics::block_bootstrap(&r.returns(), block, iterations, 12.0, 20260731);
         if samples.is_empty() {
             continue;
         }
@@ -754,9 +1900,19 @@ fn cmd_backtest_validate(iterations: usize, block: usize) -> Result<()> {
     let mut t25 = Table::new();
     t25.load_preset(UTF8_FULL)
         .apply_modifier(UTF8_ROUND_CORNERS)
-        .set_header(vec!["策略", "2018 年内收益", "2018 年内最大回撤", "2022 年内收益", "2022 年内最大回撤"]);
+        .set_header(vec![
+            "策略",
+            "2018 年内收益",
+            "2018 年内最大回撤",
+            "2022 年内收益",
+            "2022 年内最大回撤",
+        ]);
     for (label, sc, engine) in [
-        ("目标仓位(趋势锚)", SignalConfig::trend_tilt(), Engine::TargetWeight),
+        (
+            "目标仓位(趋势锚)",
+            SignalConfig::trend_tilt(),
+            Engine::TargetWeight,
+        ),
         ("目标仓位(情绪锚)", signal, Engine::TargetWeight),
         ("买入持有", signal, Engine::BuyHold),
     ] {
@@ -765,10 +1921,26 @@ fn cmd_backtest_validate(iterations: usize, block: usize) -> Result<()> {
         let y2022 = year_window_stats(&r, 2022);
         t25.add_row(vec![
             Cell::new(label),
-            Cell::new(y2018.map(|(ret, _)| format!("{:.2}%", ret * 100.0)).unwrap_or_else(|| "无数据".into())),
-            Cell::new(y2018.map(|(_, dd)| format!("{:.2}%", dd * 100.0)).unwrap_or_else(|| "无数据".into())),
-            Cell::new(y2022.map(|(ret, _)| format!("{:.2}%", ret * 100.0)).unwrap_or_else(|| "无数据".into())),
-            Cell::new(y2022.map(|(_, dd)| format!("{:.2}%", dd * 100.0)).unwrap_or_else(|| "无数据".into())),
+            Cell::new(
+                y2018
+                    .map(|(ret, _)| format!("{:.2}%", ret * 100.0))
+                    .unwrap_or_else(|| "无数据".into()),
+            ),
+            Cell::new(
+                y2018
+                    .map(|(_, dd)| format!("{:.2}%", dd * 100.0))
+                    .unwrap_or_else(|| "无数据".into()),
+            ),
+            Cell::new(
+                y2022
+                    .map(|(ret, _)| format!("{:.2}%", ret * 100.0))
+                    .unwrap_or_else(|| "无数据".into()),
+            ),
+            Cell::new(
+                y2022
+                    .map(|(_, dd)| format!("{:.2}%", dd * 100.0))
+                    .unwrap_or_else(|| "无数据".into()),
+            ),
         ]);
     }
     println!("{}", t25);
@@ -794,7 +1966,11 @@ fn cmd_backtest_validate(iterations: usize, block: usize) -> Result<()> {
             .apply_modifier(UTF8_ROUND_CORNERS)
             .set_header(vec!["策略", "区间收益", "最大回撤"]);
         for (label, sc, engine) in [
-            ("目标仓位(趋势锚)", SignalConfig::trend_tilt(), Engine::TargetWeight),
+            (
+                "目标仓位(趋势锚)",
+                SignalConfig::trend_tilt(),
+                Engine::TargetWeight,
+            ),
             ("目标仓位(情绪锚)", signal, Engine::TargetWeight),
             ("买入持有", signal, Engine::BuyHold),
         ] {
@@ -818,8 +1994,8 @@ fn cmd_backtest_validate(iterations: usize, block: usize) -> Result<()> {
     Ok(())
 }
 
-fn cmd_backtest_params() -> Result<()> {
-    println!("可调参数列表:");
+fn cmd_config_params() -> Result<()> {
+    println!("可调参数列表（`mns config <键> <值>` 修改，改后立即生效）:");
     println!();
     println!("  【目标仓位曲线】风险资产占总资产的目标权重(%)，逆向策略要求随情绪升高单调不增");
     println!("    target_weight.extreme_fear     极度恐慌 (默认: 85)");
@@ -828,16 +2004,39 @@ fn cmd_backtest_params() -> Result<()> {
     println!("    target_weight.greed            贪婪     (默认: 45)");
     println!("    target_weight.extreme_greed    极度贪婪 (默认: 35)");
     println!();
-    println!("  【再平衡】");
+    println!("  【再平衡与信号】（实盘与回测共用，不允许两条链路各设一套）");
     println!("    rebalance.band_pp                    偏离带(百分点)，越大交易越少 (默认: 4)");
     println!("    rebalance.min_trade_amount           最小交易金额 (默认: 500)");
-    println!("    rebalance.min_holding_days_for_sell  卖出最短持有天数，规避惩罚性赎回费 (默认: 30)");
+    println!("    rebalance.min_holding_days_for_sell  卖出最短持有天数 (默认: 30)");
+    println!("    rebalance.signal_smooth_days         决策信号平滑天数 (默认: 7)");
+    println!("    rebalance.zone_confirm_days          区间切换确认天数 (默认: 3)");
+    println!("    rebalance.decision_weekday           决策日 0=每天 / 1-7=周一..周日 (默认: 5)");
+    println!();
+    println!("  【风险档位与现金流】");
+    println!(
+        "    profile                     无档位/稳健/平衡/进取/custom（core_blend 0/0.4/0.6/0.8；档位抬高常驻仓位，不降低风险）"
+    );
+    println!("    target_weight.mode          阶梯 step 或线性 linear 过渡");
+    println!("    cashflow.monthly            `mns plan` 默认月投入金额");
     println!();
     println!("  【成本与现金】");
     println!("    costs.buy_fee_pct           买入费率% (默认: 0.12)");
-    println!("    costs.sell_fee_pct          卖出固定费率% (默认: 0.05)");
-    println!("    costs.cash_annual_yield     闲置现金年化% (默认: 2.0)");
-    println!("    (阶梯赎回费需直接编辑 config.toml 的 costs.redemption_tiers)");
+    println!("    costs.sell_fee_pct          卖出固定费率%，场外基金为 0 (默认: 0.0)");
+    println!("    costs.cash_annual_yield     闲置现金年化% (默认: 1.3)");
+    println!("    (阶梯赎回费与按通道结算参数需直接编辑 config.toml 的 [costs] / [channels])");
+    println!();
+    println!("  【实盘审计】`mns backtest` 默认链路");
+    println!("    backtest.data_path                   实盘日频数据集路径");
+    println!("    backtest.freshness_sla_days          数据新鲜度 SLA 天数 (默认: 30)");
+    println!("    backtest.initial_cash                账户期初本金 (默认: 10000)");
+    println!("    backtest.entry_date                  真实入场日 YYYY-MM-DD");
+    println!("    backtest.annual_trade_budget_min/max 年度交易预算 (默认: 10 / 20)");
+    println!("    backtest.decision_interval           daily / weekly / monthly (默认: weekly)");
+    println!("    backtest.execution_lag_days          信号到成交的滞后天数，须 >=1 (默认: 1)");
+    println!("    backtest.permutation_iterations      置换检验次数，须 >=100 (默认: 300)");
+    println!("    backtest.significance_percentile     择时显著性分位门槛 (默认: 80)");
+    println!("    [channels.*] qdii_feeder / cn_feeder / on_exchange_etf 各自的费率、");
+    println!("                 赎回阶梯、T+n 结算、每日限购、滑点与代理跟踪损耗");
     println!();
     println!("  【情绪阈值】决定区间划分");
     println!("    thresholds.extreme_fear    极度恐慌阈值 (默认: 30)");
@@ -848,14 +2047,42 @@ fn cmd_backtest_params() -> Result<()> {
     println!("  【资产配置】风险资产内部比例，三者之和须为 100");
     println!("    allocation.us_stocks / cn_stocks / counter_cyclical");
     println!();
-    println!("  【旧框架参数】仅供 `旧框架(现金比例)` 对照回测使用，已不驱动 mns report");
-    println!("    buy_ratio.* / sell_ratio.* / settings.annualized_target_*");
+    println!("  【显示】不驱动交易，仅改变报告/持仓表展示");
+    println!("    settings.annualized_target_high  年化收益 ≥ 此值(%)时绿色标记 (默认: 15)");
+    println!();
+    println!("  【买入冷静期】只做减速与留痕，不阻断交易、不改仓位");
+    println!("    guardrail.enabled          是否启用过热提示 (默认: true)");
+    println!("    guardrail.hot_threshold    触发提示的 FGI 分数 (默认: 75)");
+    println!("    guardrail.cooldown_days    建议延迟的交易日数 (默认: 1)");
+    println!("    guardrail.show_stats       显示历史描述性统计（未通过显著性检验）");
+    println!("    注: 自动否决买入在长期上行资产池上期望为负，故本功能不拦截。");
+    println!("        详见 docs/guardrail-experiment-2026-11-08.md");
+    println!();
+    println!("  【市场雷达】管家主动播报外部事件与行情（只做背景，不参与买卖决策）");
+    println!("    butler.market_enabled           是否抓取外部新闻与指数 (默认: true)");
+    println!("    butler.market_interval_minutes  抓取间隔分钟，30–720 (默认: 120)");
+    println!(
+        "    butler.market_brief_times       每日简报时刻，逗号分隔 HH:MM (默认: 08:10,20:40)"
+    );
+    println!("    butler.market_alert_threshold   突发提醒阈值 0.3–1.5 (默认: 0.85)");
+    println!("    butler.market_brief_threshold   进入简报的最低分 0.2–1.5 (默认: 0.60)");
+    println!("    butler.market_daily_cap         市场类提醒每天上限 (默认: 2)，与纪律提醒分开计");
+    println!("    butler.market_weekly_cap        市场类提醒每周滚动上限 (默认: 8)");
+    println!("    butler.market_min_gap_minutes   两条市场提醒的最小间隔 (默认: 30)");
+    println!("    查看当前结果: `mns-butler news`（`--why` 看打分，`--fetch` 立刻抓一次）");
     println!();
     println!("用法示例:");
-    println!("  mns backtest                           # 四种策略对比（同一数据与成本模型）");
-    println!("  mns backtest validate                  # 样本外验证 + bootstrap 分布");
-    println!("  mns backtest run --config my.toml       # 使用指定配置文件");
-    println!("  mns backtest run --compare a.toml,b.toml # 对比多个配置");
+    println!(
+        "  mns backtest                           # 实盘审计：有效性检验 + 牛熊分段 + 账户镜像"
+    );
+    println!("  mns backtest mirror                    # 只看严格执行 vs 实际执行");
+    println!("  mns backtest asset --dataset hs300     # 单资产对照实验（含 A 股本地信号对照）");
+    println!("  mns backtest update-data               # 重建三层日频数据集（含新鲜度校验）");
+    println!("  mns backtest validate-full             # 只看统计检验（可 --iterations 覆盖次数）");
+    println!(
+        "  mns backtest legacy                    # 已降级：2016-2025 月频代理对比，不可用于实盘"
+    );
+    println!("  mns guard                              # 查看当前是否处于买入冷静期");
     println!("  mns config rebalance.band_pp 6          # 放宽偏离带以减少交易");
     Ok(())
 }
@@ -878,7 +2105,6 @@ async fn cmd_update_prices() -> Result<()> {
         return Ok(());
     }
 
-    // 更新数据库并显示结果
     println!(
         "{:<10} {:<20} {:>12} {:>12} {:>8}",
         "代码", "名称", "原价格", "新价格", "来源"
@@ -886,7 +2112,6 @@ async fn cmd_update_prices() -> Result<()> {
     println!("{}", "-".repeat(66));
 
     for update in &updates {
-        // 更新数据库
         db.update_price(&update.asset_code, update.new_price)?;
 
         let old = update
@@ -918,11 +2143,9 @@ async fn cmd_update_prices() -> Result<()> {
 async fn cmd_market() -> Result<()> {
     println!("📊 市场综合概况\n");
 
-    // 获取指数数据
     println!("正在获取全球主要指数...");
     let indices = market::fetch_market_indices().await?;
 
-    // 显示指数表格
     let mut table = Table::new();
     table
         .load_preset(UTF8_FULL)
@@ -946,7 +2169,6 @@ async fn cmd_market() -> Result<()> {
 
     println!("{}", table);
 
-    // 获取恐贪指数
     println!("\n正在获取 CNN Fear & Greed Index...");
     let config = AppConfig::load()?;
     let url = &config.api.fear_greed_url;
@@ -963,46 +2185,12 @@ async fn cmd_market() -> Result<()> {
     Ok(())
 }
 
-/// 全球主要指数查询
-async fn cmd_market_indices() -> Result<()> {
-    println!("📈 全球主要指数\n");
-
-    let indices = market::fetch_market_indices().await?;
-
-    let mut table = Table::new();
-    table
-        .load_preset(UTF8_FULL)
-        .apply_modifier(UTF8_ROUND_CORNERS)
-        .set_header(vec!["指数", "价格", "涨跌", "涨跌幅"]);
-
-    for quote in &indices {
-        let change_color = if quote.change >= 0.0 {
-            Color::Green
-        } else {
-            Color::Red
-        };
-
-        table.add_row(vec![
-            Cell::new(&format!("{} {}", quote.symbol, quote.name)),
-            Cell::new(&format!("{:.2}", quote.price)),
-            Cell::new(&format!("{:+.2}", quote.change)).fg(change_color),
-            Cell::new(&format!("{:+.2}%", quote.change_percent)).fg(change_color),
-        ]);
-    }
-
-    println!("{}", table);
-
-    Ok(())
-}
-
 /// 个股基础分析
 async fn cmd_analyze(symbol: &str) -> Result<()> {
     println!("📊 分析: {}\n", symbol);
 
-    // 获取报价数据
     let quote = market::fetch_stock_quote(symbol).await?;
 
-    // 显示基础报价信息
     let mut table = Table::new();
     table
         .load_preset(UTF8_FULL)
@@ -1011,7 +2199,10 @@ async fn cmd_analyze(symbol: &str) -> Result<()> {
 
     table.add_row(vec![Cell::new("股票代码"), Cell::new(&quote.symbol)]);
     table.add_row(vec![Cell::new("名称"), Cell::new(&quote.name)]);
-    table.add_row(vec![Cell::new("当前价格"), Cell::new(&format!("{:.2}", quote.price))]);
+    table.add_row(vec![
+        Cell::new("当前价格"),
+        Cell::new(&format!("{:.2}", quote.price)),
+    ]);
 
     let change_color = if quote.change >= 0.0 {
         Color::Green

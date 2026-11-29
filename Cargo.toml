@@ -1,13 +1,112 @@
 [package]
 name = "money-never-sleep"
-version = "0.6.2"
+version = "1.0.2"
 edition = "2024"
 description = "AI-Powered Contrarian Investment Decision Assistant"
 license = "MIT"
 
+[lib]
+name = "money_never_sleep"
+path = "src/lib.rs"
+
 [[bin]]
 name = "mns"
 path = "src/main.rs"
+
+# P0 desktop shell. Kept behind a feature so the CLI builds and tests exactly
+# as before: `cargo run --bin mns-gui --features gui`.
+[[bin]]
+name = "mns-gui"
+path = "src/bin/mns-gui.rs"
+required-features = ["gui"]
+
+# Standalone CHM-style help viewer opened from the MNS tray menu.
+#   cargo run --bin mns-help --features gui
+[[bin]]
+name = "mns-help"
+path = "src/bin/mns-help.rs"
+required-features = ["gui"]
+
+# Butler 确定性内核的终端入口（唤醒/开口判定/记忆/任务）。
+[[bin]]
+name = "mns-butler"
+path = "src/bin/mns-butler.rs"
+
+# Butler daemon: keeps evaluating wake sources (schedule / ledger / tasks) and
+# delivering notifications after the GUI window is closed. Reads the ledger
+# directly through a read-only connection (facts computed at wake time); never
+# writes the ledger.
+#
+# `agent` is required: when the deterministic kernel has nothing to say, the
+# daemon may ask the external ACP agent for one short line (`agent-init`).
+[[bin]]
+name = "mns-butlerd"
+path = "src/bin/mns-butlerd.rs"
+required-features = ["agent"]
+
+# Headless verification of the ACP chain used by the GUI:
+#   cargo run --example agent_smoke --features agent
+[[example]]
+name = "agent_smoke"
+path = "examples/agent_smoke.rs"
+required-features = ["agent"]
+
+# Butler-window dialogue chain (persona + follow-up on one session):
+#   cargo run --example butler_talk_smoke --features agent
+[[example]]
+name = "butler_talk_smoke"
+path = "examples/butler_talk_smoke.rs"
+required-features = ["agent"]
+
+[features]
+default = []
+# ACP external-agent runtime. No inference endpoint / API key lives here.
+agent = ["dep:agent-client-protocol"]
+# GPUI Kit desktop + native tray. Implies the agent runtime.
+gui = ["agent", "dep:gpui-kit", "dep:gpui-tray"]
+# Headless GPUI layout tests (`cargo test --features gui-test`).
+#
+# Enable test support on gpui-pre (the engine behind gpui-kit) rather than
+# `gpui-kit/test-support`: the kit's feature also activates its optional
+# gpui-fast sibling, which needs taffy =0.15.0 while gpui-pre locks 0.15.1 —
+# Cargo forbids two semver-compatible versions, so the kit's feature cannot
+# resolve against gpui-pre at all.
+gui-test = ["gui", "gpui-pre/test-support"]
+
+# --- macOS-only helpers -----------------------------------------------------
+# The help viewer runs inside MNS.app, so AppKit draws CFBundleName ("MNS") in
+# the menu bar no matter what menu title we pass. Re-asserting the title on the
+# live NSMenu needs two msg_sends; `objc2` is already in the tree through
+# gpui-pre-macos, so this adds no extra compile unit.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+# 系统通知：UNUserNotificationCenter 是 macOS 10.14+ 的正式入口，允许本地
+# 未公证包弹横幅；`objc2` 只提供运行时，类绑定要单独引入。
+objc2-foundation = "0.3"
+objc2-user-notifications = "0.3"
+block2 = "0.6"
+
+# --- Windows 11 Toast --------------------------------------------------------
+# 未打包应用弹 Toast 需要开始菜单快捷方式上的 AppUserModelID：`IShellLinkW`
+# 建快捷方式，`IPropertyStore` 写 PKEY_AppUserModel_ID；点击回跳走 `mns:`
+# 协议，所以要能写 HKCU 注册表。WinRT 部分只用 `XmlDocument` 与
+# `ToastNotificationManager`。版本与 gpui 已依赖的 windows 0.62 对齐，不新增
+# 编译单元。
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62", features = [
+    "Data_Xml_Dom",
+    "UI_Notifications",
+    "Win32_Storage_EnhancedStorage",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Registry",
+    "Win32_System_Variant",
+    "Win32_System_WinRT",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_PropertiesSystem",
+] }
+
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
@@ -22,3 +121,19 @@ comfy-table = "7"
 dirs = "6"
 anyhow = "1"
 unicode-width = "0.2"
+# RSS 解析（市场事件雷达）。0.41 已在依赖树里（wayland-scanner 传递依赖），
+# 提为直接依赖不引入新的下载与编译单元。
+quick-xml = "0.41"
+
+# --- P0: external ACP agent -------------------------------------------------
+# `process` is required for AcpAgent (spawns the external CLI over stdio).
+agent-client-protocol = { version = "5.0", features = ["process"], optional = true }
+
+# --- P0: GPUI Kit desktop shell ---------------------------------------------
+# gpui-kit 0.9.0 pins gpui-pre =0.3.11; gpui-tray's `gpui-kit` backend allows
+# ^0.3.4, so Cargo unifies both on a single gpui-pre instance (shared types).
+gpui-kit = { version = "0.9.0", optional = true }
+gpui-tray = { version = "0.3.0", optional = true, default-features = false, features = ["gpui-kit", "menu-state"] }
+# Only used to turn on `gpui-pre/test-support` for headless layout tests; the
+# version range matches gpui-kit's own pin so Cargo unifies both.
+gpui-pre = { version = "0.3", optional = true, default-features = false }

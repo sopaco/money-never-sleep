@@ -1,9 +1,9 @@
 // src/market.rs - 市场数据获取模块
 
-use anyhow::{Result, bail};
-use serde::{Deserialize, Serialize};
-use comfy_table::{Table, Cell, Color};
 use crate::quote;
+use anyhow::{Result, bail};
+use comfy_table::{Cell, Color, Table};
+use serde::{Deserialize, Serialize};
 
 /// 市场报价数据
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -46,22 +46,30 @@ pub async fn fetch_market_indices() -> Result<Vec<MarketQuote>> {
     let mut quotes = Vec::new();
     let mut errors: Vec<(&str, String)> = Vec::new();
 
-    for (symbol, default_name) in MARKET_INDICES {
-        match quote::fetch_full_quote(symbol).await {
+    for (index, (symbol, default_name)) in MARKET_INDICES.iter().enumerate() {
+        // Yahoo 在连续请求后会短暂返回 403（实测连续 9 次必挂）。串行之间
+        // 留一点间隔，失败再退避一次——`mns market` 是用户当场运行的命令，
+        // 报一串 403 比多等两秒更糟。
+        if index > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        let mut attempt = quote::fetch_full_quote(symbol).await;
+        if attempt.is_err() {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            attempt = quote::fetch_full_quote(symbol).await;
+        }
+        match attempt {
             Ok(q) => {
                 let mut quote: MarketQuote = q.into();
-                // 使用预定义的中文名称
                 quote.name = default_name.to_string();
                 quotes.push(quote);
             }
             Err(e) => {
-                // 收集错误信息，稍后统一显示
                 errors.push((*symbol, e.to_string()));
             }
         }
     }
 
-    // 使用表格显示获取失败的指数
     if !errors.is_empty() {
         let mut error_table = Table::new();
         error_table

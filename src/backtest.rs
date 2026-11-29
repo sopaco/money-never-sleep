@@ -14,23 +14,18 @@
 
 use crate::config::AppConfig;
 use crate::metrics::{self, CashFlow, RiskMetrics};
-use crate::models::Position;
-use crate::strategy::{calculate_buy_suggestions, calculate_sell_suggestions, check_risk_warnings};
 use chrono::{Datelike, NaiveDate};
 use comfy_table::{Cell, Color, Table, modifiers::UTF8_ROUND_CORNERS, presets::UTF8_FULL};
 use std::collections::HashMap;
 
 /// 真实全收益数据集（人民币计价，含分红，无拼接断点）
-const DATASET: &str =
-    include_str!("../.agents/skills/mns-backtest/data/monthly_total_return.csv");
+const DATASET: &str = include_str!("../.agents/skills/mns-backtest/data/monthly_total_return.csv");
 
 /// 样本外 holdout 区块（CNN 近端 FGI，与主序列不连续，单独回测）
 const DATASET_HOLDOUT: &str =
     include_str!("../.agents/skills/mns-backtest/data/monthly_total_return_holdout.csv");
 
 pub const LEG_NAMES: [&str; 3] = ["美股(纳指QDII)", "A股(红利)", "黄金"];
-pub const LEG_CODES: [&str; 3] = ["US", "CN", "GOLD"];
-pub const LEG_CATEGORIES: [&str; 3] = ["us_stocks", "cn_stocks", "counter_cyclical"];
 
 // ───────────────────────── 数据 ─────────────────────────
 
@@ -64,8 +59,12 @@ pub fn parse_dataset(data: &str) -> Vec<MonthRow> {
         let (Ok(y), Ok(m)) = (ym[0].parse::<i32>(), ym[1].parse::<u32>()) else {
             continue;
         };
-        let Some(date) = month_end(y, m) else { continue };
-        let Ok(fgi) = p[1].parse::<f64>() else { continue };
+        let Some(date) = month_end(y, m) else {
+            continue;
+        };
+        let Ok(fgi) = p[1].parse::<f64>() else {
+            continue;
+        };
         let mut prices = [0.0; 3];
         let mut ok = true;
         for i in 0..3 {
@@ -113,24 +112,26 @@ impl Leg {
         self.shares() * price
     }
 
-    fn cost_basis(&self) -> f64 {
-        self.lots.iter().map(|l| l.shares * l.price).sum()
-    }
-
+    /// 平均成本（FIFO 测试断言用）
+    #[cfg(test)]
     fn avg_cost(&self) -> f64 {
         let s = self.shares();
-        if s > 0.0 { self.cost_basis() / s } else { 0.0 }
-    }
-
-    fn first_buy(&self) -> Option<NaiveDate> {
-        self.lots.first().map(|l| l.date)
+        if s > 0.0 {
+            self.lots.iter().map(|l| l.shares * l.price).sum::<f64>() / s
+        } else {
+            0.0
+        }
     }
 
     fn buy(&mut self, shares: f64, price: f64, date: NaiveDate) {
         if shares <= 0.0 {
             return;
         }
-        self.lots.push(Lot { shares, price, date });
+        self.lots.push(Lot {
+            shares,
+            price,
+            date,
+        });
     }
 
     /// FIFO 卖出指定份额，按每个批次各自的持有天数计赎回费。
@@ -164,42 +165,35 @@ impl Leg {
             remaining -= take;
             let left = lot.shares - take;
             if left > 1e-12 {
-                keep.push(Lot { shares: left, price: lot.price, date: lot.date });
+                keep.push(Lot {
+                    shares: left,
+                    price: lot.price,
+                    date: lot.date,
+                });
             }
         }
         self.lots = keep;
         self.lots.sort_by_key(|l| l.date);
         (net, fees, sold)
     }
-
-    fn to_position(&self, idx: usize, price: f64) -> Option<Position> {
-        let shares = self.shares();
-        if shares <= 0.0 {
-            return None;
-        }
-        Some(Position {
-            id: idx as i64 + 1,
-            asset_code: LEG_CODES[idx].to_string(),
-            asset_name: LEG_NAMES[idx].to_string(),
-            category: LEG_CATEGORIES[idx].to_string(),
-            shares,
-            cost_price: self.avg_cost(),
-            current_price: Some(price),
-            first_buy_date: self
-                .first_buy()
-                .map(|d| d.format("%Y-%m-%d").to_string())
-                .unwrap_or_default(),
-            updated_at: String::new(),
-        })
-    }
 }
 
 // ───────────────────────── 回测配置 ─────────────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InflowFreq {
+    /// 每年 3 月后首个月一次性注资（旧行为）
+    #[default]
+    Annual,
+    /// 每月注资，年额均分到 12 个月
+    Monthly,
+}
 
 #[derive(Debug, Clone)]
 pub struct BacktestConfig {
     pub initial_cash: f64,
     pub annual_inflow: f64,
+    pub inflow_freq: InflowFreq,
     pub start_date: NaiveDate,
     pub end_date: NaiveDate,
 }
@@ -209,6 +203,7 @@ impl Default for BacktestConfig {
         Self {
             initial_cash: 100_000.0,
             annual_inflow: 50_000.0,
+            inflow_freq: InflowFreq::Annual,
             start_date: NaiveDate::from_ymd_opt(2016, 1, 1).unwrap(),
             end_date: NaiveDate::from_ymd_opt(2025, 4, 30).unwrap(),
         }
@@ -221,6 +216,7 @@ impl BacktestConfig {
         Self {
             initial_cash,
             annual_inflow,
+            inflow_freq: InflowFreq::Annual,
             start_date: rows.first().map(|r| r.date).unwrap_or_default(),
             end_date: rows.last().map(|r| r.date).unwrap_or_default(),
         }
@@ -232,8 +228,6 @@ impl BacktestConfig {
 pub enum Engine {
     /// 目标仓位 + 偏离带（新框架）
     TargetWeight,
-    /// 旧框架：买入=现金的百分比，卖出=份额的百分比 + 逆向加权
-    Legacy,
     /// 买入持有基准：按 allocation 固定权重，仅注资时买入，不再平衡
     BuyHold,
     /// 买入持有 + 年度再平衡（用于分离"再平衡贡献"与"择时贡献"）
@@ -244,7 +238,6 @@ impl Engine {
     pub fn label(&self) -> &'static str {
         match self {
             Engine::TargetWeight => "目标仓位+偏离带",
-            Engine::Legacy => "旧框架(现金比例)",
             Engine::BuyHold => "买入持有",
             Engine::BuyHoldRebalanced => "买入持有+年度再平衡",
         }
@@ -268,6 +261,10 @@ pub enum Anchor {
 pub struct SignalConfig {
     /// 移动平均窗口（月）。1 = 不平滑（旧行为）
     pub smooth_months: usize,
+    /// 信号产生到实际成交的滞后（月）。>=1 才不会用"未公布的月末情绪
+    /// 按同一月末净值同刻成交"。实盘主链路已迁至 `audit.rs` 的 T+lag 日频模型，
+    /// 这里的滞后仅用于让 legacy 长周期演示不再隐含前视偏差。
+    pub execution_lag_months: usize,
     pub anchor: Anchor,
     /// 趋势均线窗口（月）
     pub trend_months: usize,
@@ -283,6 +280,7 @@ impl Default for SignalConfig {
     fn default() -> Self {
         Self {
             smooth_months: 3,
+            execution_lag_months: 1,
             anchor: Anchor::SentimentOnly,
             trend_months: 12,
             trend_on_weight: 95.0,
@@ -294,7 +292,10 @@ impl Default for SignalConfig {
 
 impl SignalConfig {
     pub fn trend_tilt() -> Self {
-        Self { anchor: Anchor::TrendTilt, ..Self::default() }
+        Self {
+            anchor: Anchor::TrendTilt,
+            ..Self::default()
+        }
     }
 
     /// 情绪倾斜量（百分点），随情绪升高单调递减
@@ -346,7 +347,11 @@ pub fn compute_target_risk_weights(
                         // 历史不足时按上升趋势处理，避免开局系统性空仓
                         let up = i + 1 < w || row.prices[leg] >= ma;
                         base += sleeve[leg]
-                            * if up { cfg.trend_on_weight } else { cfg.trend_off_weight };
+                            * if up {
+                                cfg.trend_on_weight
+                            } else {
+                                cfg.trend_off_weight
+                            };
                     }
                     let tilted = base + cfg.tilt_for(config, signals[i]);
                     (tilted / 100.0).clamp(0.0, 1.0)
@@ -415,20 +420,31 @@ pub struct BacktestResult {
     pub xirr: f64,
     /// 简单年化，仅为与旧版口径对照
     pub naive_annualized: f64,
+    /// 主口径：剔除资金流影响的复合净值最大回撤
     pub max_drawdown: f64,
+    /// 对照口径：含外部注资的账户总资产曲线最大回撤（旧版唯一口径）
+    pub max_drawdown_account: f64,
     pub risk: RiskMetrics,
     pub total_fees: f64,
     pub cash_interest: f64,
     pub trades: Vec<Trade>,
     pub buy_count: usize,
     pub sell_count: usize,
+    /// 注资月发生的成交（并非择时信号驱动）
+    pub inflow_driven_trades: usize,
+    /// 无注资月发生的成交（纯信号驱动）
+    pub signal_driven_trades: usize,
     pub monthly: Vec<Monthly>,
     pub trades_per_year: f64,
 }
 
 impl BacktestResult {
     pub fn returns(&self) -> Vec<f64> {
-        self.monthly.iter().skip(1).map(|m| m.period_return).collect()
+        self.monthly
+            .iter()
+            .skip(1)
+            .map(|m| m.period_return)
+            .collect()
     }
 }
 
@@ -453,7 +469,10 @@ impl State {
             total_inflow: initial,
             fees: 0.0,
             interest: 0.0,
-            flows: vec![CashFlow { date: start, amount: -initial }],
+            flows: vec![CashFlow {
+                date: start,
+                amount: -initial,
+            }],
             trades: Vec::new(),
             last_inflow_year: 0,
         }
@@ -469,12 +488,6 @@ impl State {
 
     fn total(&self, prices: &[f64; 3]) -> f64 {
         self.cash + self.leg_values(prices).iter().sum::<f64>()
-    }
-
-    fn positions(&self, prices: &[f64; 3]) -> Vec<Position> {
-        (0..3)
-            .filter_map(|i| self.legs[i].to_position(i, prices[i]))
-            .collect()
     }
 
     fn do_buy(
@@ -571,6 +584,12 @@ pub fn run(
     let owned: Vec<MonthRow> = data.iter().map(|r| (*r).clone()).collect();
     let signals = smooth_fgi(&owned, signal_cfg.smooth_months);
     let target_ws = compute_target_risk_weights(config, &owned, &signals, signal_cfg);
+    // 执行滞后：第 i 月只能按 i-lag 月已产生的信号成交，不再"用月末情绪
+    // 按同一月末净值同刻成交"。lag>=1 是消除前视偏差的最低要求。
+    let lag = signal_cfg.execution_lag_months;
+    let effective_ws: Vec<f64> = (0..target_ws.len())
+        .map(|i| target_ws[i.saturating_sub(lag)])
+        .collect();
 
     let costs = &config.costs;
     let band = config.rebalance.band_pp;
@@ -591,15 +610,29 @@ pub fn run(
             st.cash = grown;
         }
 
-        // 2) 年度注资（每年3月末之后的首个月）
+        // 2) 注资：年频（每年3月末之后的首个月）或月频（年额/12）
         let mut inflow = 0.0;
-        if row.date.year() > st.last_inflow_year && row.date.month() >= 3 && i > 0 {
-            st.cash += bt.annual_inflow;
-            st.total_inflow += bt.annual_inflow;
-            st.last_inflow_year = row.date.year();
-            inflow = bt.annual_inflow;
-            st.flows.push(CashFlow { date: row.date, amount: -bt.annual_inflow });
-        } else if i == 0 {
+        if i > 0 {
+            let amount = match bt.inflow_freq {
+                InflowFreq::Annual
+                    if row.date.year() > st.last_inflow_year && row.date.month() >= 3 =>
+                {
+                    st.last_inflow_year = row.date.year();
+                    bt.annual_inflow
+                }
+                InflowFreq::Monthly => bt.annual_inflow / 12.0,
+                _ => 0.0,
+            };
+            if amount > 0.0 {
+                st.cash += amount;
+                st.total_inflow += amount;
+                inflow = amount;
+                st.flows.push(CashFlow {
+                    date: row.date,
+                    amount: -amount,
+                });
+            }
+        } else {
             st.last_inflow_year = row.date.year();
         }
 
@@ -613,20 +646,27 @@ pub fn run(
                 config,
                 row,
                 config.sleeve_split(),
-                target_ws[i],
+                effective_ws[i],
                 &zone,
                 band,
                 min_trade,
                 min_hold,
             ),
-            Engine::Legacy => step_legacy(&mut st, config, row, signal, &zone),
             Engine::BuyHold => {
                 // 只在有可投现金时按固定权重建仓，之后不动
                 if st.cash > min_trade {
                     let (a, b, c) = config.sleeve_split();
                     let cash = st.cash;
                     for (leg, w) in [(0, a), (1, b), (2, c)] {
-                        st.do_buy(leg, cash * w, row.prices[leg], row.date, costs, &zone, row.fgi);
+                        st.do_buy(
+                            leg,
+                            cash * w,
+                            row.prices[leg],
+                            row.date,
+                            costs,
+                            &zone,
+                            row.fgi,
+                        );
                     }
                 }
             }
@@ -637,12 +677,27 @@ pub fn run(
                     let (a, b, c) = config.sleeve_split();
                     let cash = st.cash;
                     for (leg, w) in [(0, a), (1, b), (2, c)] {
-                        st.do_buy(leg, cash * w, row.prices[leg], row.date, costs, &zone, row.fgi);
+                        st.do_buy(
+                            leg,
+                            cash * w,
+                            row.prices[leg],
+                            row.date,
+                            costs,
+                            &zone,
+                            row.fgi,
+                        );
                     }
                 }
                 if yearly && i > 0 {
                     rebalance_to_weights(
-                        &mut st, config, row, config.sleeve_split(), 1.0, &zone, 0.0, min_trade,
+                        &mut st,
+                        config,
+                        row,
+                        config.sleeve_split(),
+                        1.0,
+                        &zone,
+                        0.0,
+                        min_trade,
                         min_hold,
                     );
                 }
@@ -669,9 +724,13 @@ pub fn run(
             total_value: total,
             inflow,
             period_return,
-            risk_weight: if total > 0.0 { risk_value / total * 100.0 } else { 0.0 },
+            risk_weight: if total > 0.0 {
+                risk_value / total * 100.0
+            } else {
+                0.0
+            },
             target_risk_weight: match engine {
-                Engine::TargetWeight => target_ws[i] * 100.0,
+                Engine::TargetWeight => effective_ws[i] * 100.0,
                 _ => 100.0,
             },
         });
@@ -713,7 +772,14 @@ fn rebalance_to_weights(
         let drift_pp = excess / total * 100.0;
         if drift_pp > band && excess >= min_trade {
             st.do_sell(
-                leg, excess, row.prices[leg], row.date, costs, min_hold, zone, row.fgi,
+                leg,
+                excess,
+                row.prices[leg],
+                row.date,
+                costs,
+                min_hold,
+                zone,
+                row.fgi,
             );
         }
     }
@@ -748,54 +814,6 @@ fn rebalance_to_weights(
     }
 }
 
-/// 旧框架：买入=可用现金的百分比（逆向加权分配），卖出=份额的百分比。
-/// 保留以便在同一成本模型下与新框架做公平对照。
-fn step_legacy(
-    st: &mut State,
-    config: &AppConfig,
-    row: &MonthRow,
-    signal: f64,
-    zone: &str,
-) {
-    let costs = &config.costs;
-    let min_hold = config.rebalance.min_holding_days_for_sell;
-    let positions = st.positions(&row.prices);
-
-    // 卖出
-    let sells = calculate_sell_suggestions(config, signal, &positions);
-    for s in &sells {
-        if let Some(leg) = LEG_CODES.iter().position(|c| *c == s.asset_code) {
-            st.do_sell(
-                leg,
-                s.sell_amount,
-                row.prices[leg],
-                row.date,
-                costs,
-                min_hold,
-                zone,
-                row.fgi,
-            );
-        }
-    }
-
-    // 买入
-    let positions = st.positions(&row.prices);
-    let warns = check_risk_warnings(config, signal, &positions);
-    let buy = calculate_buy_suggestions(config, signal, st.cash, &positions, &[], &warns);
-    if buy.total_amount <= 0.0 {
-        return;
-    }
-    let (a, b, c) = config.sleeve_split();
-    let amounts = [
-        buy.total_amount * a,
-        buy.total_amount * b,
-        buy.total_amount * c,
-    ];
-    for leg in 0..3 {
-        st.do_buy(leg, amounts[leg], row.prices[leg], row.date, costs, zone, row.fgi);
-    }
-}
-
 fn finalize(
     config: &AppConfig,
     bt: &BacktestConfig,
@@ -805,7 +823,10 @@ fn finalize(
 ) -> BacktestResult {
     let final_value = monthly.last().map(|m| m.total_value).unwrap_or(0.0);
     let end = monthly.last().map(|m| m.date).unwrap_or(bt.end_date);
-    st.flows.push(CashFlow { date: end, amount: final_value });
+    st.flows.push(CashFlow {
+        date: end,
+        amount: final_value,
+    });
 
     let total_return = if st.total_inflow > 0.0 {
         final_value / st.total_inflow - 1.0
@@ -821,7 +842,18 @@ fn finalize(
     let xirr = metrics::xirr(&st.flows).unwrap_or(naive);
 
     let values: Vec<f64> = monthly.iter().map(|m| m.total_value).collect();
-    let max_dd = metrics::max_drawdown(&values);
+    let max_dd_account = metrics::max_drawdown(&values);
+    // 主口径改用剔除资金流影响的复合净值：含注资的账户曲线会被新资金抬高
+    // 峰值、系统性低估回撤（旧版把这条曲线当作唯一口径）。
+    let mut equity = Vec::with_capacity(monthly.len());
+    let mut unit = 1.0_f64;
+    for (i, m) in monthly.iter().enumerate() {
+        if i > 0 {
+            unit *= 1.0 + m.period_return;
+        }
+        equity.push(unit);
+    }
+    let max_dd = metrics::max_drawdown(&equity);
     let returns: Vec<f64> = monthly.iter().skip(1).map(|m| m.period_return).collect();
     let risk = metrics::risk_metrics(
         &returns,
@@ -838,6 +870,19 @@ fn finalize(
     } else {
         0.0
     };
+    // 区分「年度注资带来的被动买入」与「纯信号驱动的择时交易」。
+    // 旧版把两者混在一起算频次，导致 3.4 次/年被误读为策略换手。
+    let inflow_months: std::collections::HashSet<(i32, u32)> = monthly
+        .iter()
+        .filter(|m| m.inflow > 0.0)
+        .map(|m| (m.date.year(), m.date.month()))
+        .collect();
+    let inflow_driven = st
+        .trades
+        .iter()
+        .filter(|t| inflow_months.contains(&(t.date.year(), t.date.month())))
+        .count();
+    let signal_driven = st.trades.len() - inflow_driven;
 
     BacktestResult {
         name: engine.label().to_string(),
@@ -848,12 +893,15 @@ fn finalize(
         xirr,
         naive_annualized: naive,
         max_drawdown: max_dd,
+        max_drawdown_account: max_dd_account,
         risk,
         total_fees: st.fees,
         cash_interest: st.interest,
         trades: st.trades,
         buy_count,
         sell_count,
+        inflow_driven_trades: inflow_driven,
+        signal_driven_trades: signal_driven,
         monthly,
         trades_per_year,
     }
@@ -870,14 +918,34 @@ pub fn print_report(r: &BacktestResult) {
     println!("  【收益概览】");
     println!("    总投入资金:       ¥{:>12.2}", r.total_inflow);
     println!("    期末总资产:       ¥{:>12.2}", r.final_value);
-    println!("    总收益:           ¥{:>12.2}", r.final_value - r.total_inflow);
-    println!("    总收益率:                 {:>10.2}%", r.total_return * 100.0);
+    println!(
+        "    总收益:           ¥{:>12.2}",
+        r.final_value - r.total_inflow
+    );
+    println!(
+        "    总收益率:                 {:>10.2}%",
+        r.total_return * 100.0
+    );
     println!("    年化(XIRR):               {:>10.2}%", r.xirr * 100.0);
-    println!("    年化(简单口径):           {:>10.2}%", r.naive_annualized * 100.0);
+    println!(
+        "    年化(简单口径):           {:>10.2}%",
+        r.naive_annualized * 100.0
+    );
     println!();
     println!("  【风险】");
-    println!("    最大回撤:                 {:>10.2}%", r.max_drawdown * 100.0);
-    println!("    年化波动:                 {:>10.2}%", r.risk.volatility * 100.0);
+    println!(
+        "    最大回撤(剔除资金流/主口径): {:>8.2}%",
+        r.max_drawdown * 100.0
+    );
+    println!(
+        "    最大回撤(含注资/旧口径):    {:>8.2}%",
+        r.max_drawdown_account * 100.0
+    );
+    println!("    （注：月频采样仍不含月内低点，日频口径见 `mns backtest`）");
+    println!(
+        "    年化波动:                 {:>10.2}%",
+        r.risk.volatility * 100.0
+    );
     println!("    Sharpe:                   {:>10.2}", r.risk.sharpe);
     println!("    Sortino:                  {:>10.2}", r.risk.sortino);
     println!("    Calmar:                   {:>10.2}", r.risk.calmar);
@@ -887,13 +955,24 @@ pub fn print_report(r: &BacktestResult) {
     println!("    现金利息收入:     ¥{:>12.2}", r.cash_interest);
     println!(
         "    费用占期末资产:           {:>10.2}%",
-        if r.final_value > 0.0 { r.total_fees / r.final_value * 100.0 } else { 0.0 }
+        if r.final_value > 0.0 {
+            r.total_fees / r.final_value * 100.0
+        } else {
+            0.0
+        }
     );
     println!();
     println!("  【交易】");
     println!(
         "    买入 {:>3} 次 | 卖出 {:>3} 次 | 合计 {:>3} 次 | 年均 {:.1} 次",
-        r.buy_count, r.sell_count, r.trades.len(), r.trades_per_year
+        r.buy_count,
+        r.sell_count,
+        r.trades.len(),
+        r.trades_per_year
+    );
+    println!(
+        "    其中：注资驱动 {} 笔 / 纯信号驱动 {} 笔（策略换手只看后者）",
+        r.inflow_driven_trades, r.signal_driven_trades
     );
 
     let mut by_leg: HashMap<usize, (usize, f64)> = HashMap::new();
@@ -905,7 +984,12 @@ pub fn print_report(r: &BacktestResult) {
     let mut legs: Vec<_> = by_leg.into_iter().collect();
     legs.sort_by_key(|(k, _)| *k);
     for (leg, (n, amt)) in legs {
-        println!("      {} {:>4} 次, ¥{:>12.2}", pad_to_width(LEG_NAMES[leg], 16), n, amt);
+        println!(
+            "      {} {:>4} 次, ¥{:>12.2}",
+            pad_to_width(LEG_NAMES[leg], 16),
+            n,
+            amt
+        );
     }
     println!();
 
@@ -917,7 +1001,9 @@ pub fn print_report(r: &BacktestResult) {
 fn print_yearly(r: &BacktestResult) {
     println!("  【逐年表现】");
     let mut table = Table::new();
-    table.load_preset(UTF8_FULL).apply_modifier(UTF8_ROUND_CORNERS);
+    table
+        .load_preset(UTF8_FULL)
+        .apply_modifier(UTF8_ROUND_CORNERS);
     table.set_header(vec![
         Cell::new("年份"),
         Cell::new("收益"),
@@ -943,7 +1029,11 @@ fn print_yearly(r: &BacktestResult) {
         let avg_fgi = ms.iter().map(|m| m.signal).sum::<f64>() / ms.len() as f64;
         let last = ms[ms.len() - 1];
         let pct = |v: f64| {
-            if last.total_value > 0.0 { v / last.total_value * 100.0 } else { 0.0 }
+            if last.total_value > 0.0 {
+                v / last.total_value * 100.0
+            } else {
+                0.0
+            }
         };
         let composition = format!(
             "{:.0}/{:.0}/{:.0}/{:.0}%",
@@ -1022,7 +1112,9 @@ pub fn print_comparison(results: &[BacktestResult]) {
     println!("=================================================================");
     println!();
     let mut table = Table::new();
-    table.load_preset(UTF8_FULL).apply_modifier(UTF8_ROUND_CORNERS);
+    table
+        .load_preset(UTF8_FULL)
+        .apply_modifier(UTF8_ROUND_CORNERS);
     table.set_header(vec![
         Cell::new("策略"),
         Cell::new("年化XIRR"),
@@ -1034,7 +1126,11 @@ pub fn print_comparison(results: &[BacktestResult]) {
         Cell::new("年均交易"),
     ]);
     for r in results {
-        let c = if r.xirr >= 0.0 { Color::Green } else { Color::Red };
+        let c = if r.xirr >= 0.0 {
+            Color::Green
+        } else {
+            Color::Red
+        };
         table.add_row(vec![
             Cell::new(&r.name),
             Cell::new(format!("{:.2}%", r.xirr * 100.0)).fg(c),
@@ -1050,12 +1146,132 @@ pub fn print_comparison(results: &[BacktestResult]) {
     println!();
 }
 
+/// 风险档位对比：三档预设 + 买入持有基准，同一数据/成本/带宽。
+pub fn print_profile_comparison(results: &[BacktestResult]) {
+    println!();
+    println!("=================================================================");
+    println!("   档位对比：常驻仓位 / 年换手 / 预期回撤（同一数据、同一成本模型）");
+    println!("=================================================================");
+    println!();
+    println!("  说明：4 个档位本质是「常驻仓位地板」(core_blend)，不是风险等级。");
+    println!("        档位越高＝底仓越高、择时摆幅越小，回撤未必更低；请按三维指标选档。");
+    println!();
+    let mut table = Table::new();
+    table
+        .load_preset(UTF8_FULL)
+        .apply_modifier(UTF8_ROUND_CORNERS);
+    table.set_header(vec![
+        Cell::new("档位"),
+        Cell::new("常驻仓位"),
+        Cell::new("年化XIRR"),
+        Cell::new("最大回撤(主口径)"),
+        Cell::new("Calmar"),
+        Cell::new("纯信号笔/年"),
+        Cell::new("总笔/年"),
+        Cell::new("费用"),
+    ]);
+    for r in results {
+        let c = if r.xirr >= 0.0 {
+            Color::Green
+        } else {
+            Color::Red
+        };
+        let core = r.monthly.iter().map(|m| m.target_risk_weight).sum::<f64>()
+            / r.monthly.len().max(1) as f64;
+        let years = match (r.monthly.first(), r.monthly.last()) {
+            (Some(a), Some(b)) => (b.date - a.date).num_days() as f64 / 365.0,
+            _ => 0.0,
+        };
+        let signal_per_year = if years > 0.0 {
+            r.signal_driven_trades as f64 / years
+        } else {
+            0.0
+        };
+        table.add_row(vec![
+            Cell::new(&r.name),
+            Cell::new(format!("{:.1}%", core)),
+            Cell::new(format!("{:.2}%", r.xirr * 100.0)).fg(c),
+            Cell::new(format!("{:.2}%", r.max_drawdown * 100.0)),
+            Cell::new(format!("{:.2}", r.risk.calmar)),
+            Cell::new(format!("{:.1}", signal_per_year)),
+            Cell::new(format!("{:.1}", r.trades_per_year)),
+            Cell::new(format!("¥{:.0}", r.total_fees)),
+        ]);
+    }
+    println!("{}", table);
+    println!();
+}
+
+/// 注资频率对比：年频 vs 月频（其余条件完全相同）。
+pub fn print_inflow_comparison(results: &[BacktestResult]) {
+    println!();
+    println!("=================================================================");
+    println!("   注资频率对比（同一策略/数据/成本，年额均分）");
+    println!("=================================================================");
+    println!();
+    let mut table = Table::new();
+    table
+        .load_preset(UTF8_FULL)
+        .apply_modifier(UTF8_ROUND_CORNERS);
+    table.set_header(vec![
+        Cell::new("注资方式"),
+        Cell::new("年化XIRR"),
+        Cell::new("最大回撤"),
+        Cell::new("Calmar"),
+        Cell::new("年均交易"),
+        Cell::new("费用"),
+    ]);
+    for r in results {
+        let c = if r.xirr >= 0.0 {
+            Color::Green
+        } else {
+            Color::Red
+        };
+        table.add_row(vec![
+            Cell::new(&r.name),
+            Cell::new(format!("{:.2}%", r.xirr * 100.0)).fg(c),
+            Cell::new(format!("{:.2}%", r.max_drawdown * 100.0)),
+            Cell::new(format!("{:.2}", r.risk.calmar)),
+            Cell::new(format!("{:.1}", r.trades_per_year)),
+            Cell::new(format!("¥{:.0}", r.total_fees)),
+        ]);
+    }
+    println!("{}", table);
+    println!();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn d(y: i32, m: u32, day: u32) -> NaiveDate {
         NaiveDate::from_ymd_opt(y, m, day).unwrap()
+    }
+
+    #[test]
+    fn 趋势锚的目标仓位不受风险档位影响() {
+        use crate::config::{AppConfig, RiskProfile};
+
+        let rows = load_main();
+        let signals = vec![50.0; rows.len()];
+        let cfg = SignalConfig::trend_tilt();
+
+        let base = AppConfig::default_config();
+        let mut profiled = base.clone();
+        profiled.apply_profile(RiskProfile::Aggressive);
+
+        let a = compute_target_risk_weights(&base, &rows, &signals, &cfg);
+        let b = compute_target_risk_weights(&profiled, &rows, &signals, &cfg);
+        assert_eq!(a.len(), b.len());
+        for (x, y) in a.iter().zip(&b) {
+            assert!((x - y).abs() < 1e-12, "TrendTilt 不应受 profile 影响");
+        }
+
+        // 情绪锚则应受 profile 影响
+        let senti = SignalConfig::default();
+        let c = compute_target_risk_weights(&base, &rows, &signals, &senti);
+        let d = compute_target_risk_weights(&profiled, &rows, &signals, &senti);
+        assert!(c.iter().zip(&d).any(|(x, y)| (x - y).abs() > 1e-6));
     }
 
     #[test]
@@ -1069,7 +1285,9 @@ mod tests {
                 assert!(
                     ch.abs() < 0.35,
                     "{} 第{}腿单月跳变 {:.1}% 疑似数据断点",
-                    w[1].date, leg, ch * 100.0
+                    w[1].date,
+                    leg,
+                    ch * 100.0
                 );
             }
         }
@@ -1108,7 +1326,14 @@ mod tests {
 
     #[test]
     fn 阶梯赎回费应按批次持有天数分别计算() {
-        let costs = crate::config::Costs::default();
+        // 显式构造旧阶梯，让本测试只验证 FIFO 分批计费机制，
+        // 不与生产默认成本参数耦合（默认值已改为实盘 007605 真实规则）。
+        let costs = crate::config::Costs {
+            buy_fee_pct: 0.12,
+            sell_fee_pct: 0.05,
+            cash_annual_yield: 2.0,
+            redemption_tiers: vec![(7, 1.5), (30, 0.75), (365, 0.5), (730, 0.25)],
+        };
         let mut leg = Leg::default();
         leg.buy(100.0, 1.0, d(2020, 1, 1)); // 持有 1827 天 → 免赎回费
         leg.buy(100.0, 1.0, d(2024, 12, 29)); // 持有 3 天 → 落入 <7 天惩罚档 1.5%
@@ -1139,13 +1364,22 @@ mod tests {
 
     #[test]
     fn fifo_应先卖最早批次() {
-        let costs = crate::config::Costs { buy_fee_pct: 0.0, sell_fee_pct: 0.0, cash_annual_yield: 0.0, redemption_tiers: vec![] };
+        let costs = crate::config::Costs {
+            buy_fee_pct: 0.0,
+            sell_fee_pct: 0.0,
+            cash_annual_yield: 0.0,
+            redemption_tiers: vec![],
+        };
         let mut leg = Leg::default();
         leg.buy(10.0, 1.0, d(2020, 1, 1));
         leg.buy(10.0, 5.0, d(2021, 1, 1));
         leg.sell_fifo(10.0, 3.0, d(2023, 1, 1), &costs, 0);
         // 卖掉最早的低成本批次后，剩余成本应为第二批的 5.0
-        assert!((leg.avg_cost() - 5.0).abs() < 1e-9, "avg={}", leg.avg_cost());
+        assert!(
+            (leg.avg_cost() - 5.0).abs() < 1e-9,
+            "avg={}",
+            leg.avg_cost()
+        );
     }
 
     #[test]
@@ -1153,7 +1387,13 @@ mod tests {
         let cfg = AppConfig::default_config();
         let rows = load_main();
         let bt = BacktestConfig::default();
-        let r = run(&cfg, &bt, &SignalConfig::default(), Engine::TargetWeight, &rows);
+        let r = run(
+            &cfg,
+            &bt,
+            &SignalConfig::default(),
+            Engine::TargetWeight,
+            &rows,
+        );
         // 跳过建仓初期，检查权重跟踪误差
         let late: Vec<&Monthly> = r.monthly.iter().skip(12).collect();
         let bad = late
@@ -1170,12 +1410,19 @@ mod tests {
 
     #[test]
     fn 目标仓位框架不应出现弹药几何衰减() {
-        // 旧框架在连续恐慌期会越买越少（每次只花现金的固定比例）。
-        // 新框架应能把仓位推到目标附近，因此极度恐慌期末现金占比应显著低于目标留存。
+        // 回归防护：若买入退化为"每次只花现金的固定比例"，
+        // 连续恐慌期会越买越少（弹药几何衰减）。
+        // 正确实现应能把仓位推到目标附近，因此极度恐慌期现金占比应显著低于目标留存。
         let cfg = AppConfig::default_config();
         let rows = load_main();
         let bt = BacktestConfig::default();
-        let r = run(&cfg, &bt, &SignalConfig::default(), Engine::TargetWeight, &rows);
+        let r = run(
+            &cfg,
+            &bt,
+            &SignalConfig::default(),
+            Engine::TargetWeight,
+            &rows,
+        );
         let fear_months: Vec<&Monthly> = r
             .monthly
             .iter()
@@ -1183,8 +1430,8 @@ mod tests {
             .filter(|m| m.signal < cfg.thresholds.extreme_fear)
             .collect();
         if !fear_months.is_empty() {
-            let avg_risk = fear_months.iter().map(|m| m.risk_weight).sum::<f64>()
-                / fear_months.len() as f64;
+            let avg_risk =
+                fear_months.iter().map(|m| m.risk_weight).sum::<f64>() / fear_months.len() as f64;
             assert!(
                 avg_risk > 60.0,
                 "极度恐慌期平均风险仓位仅 {:.1}%，疑似弹药衰减",
@@ -1205,8 +1452,20 @@ mod tests {
             redemption_tiers: vec![],
         };
         let with_cost = AppConfig::default_config();
-        let a = run(&free, &bt, &SignalConfig::default(), Engine::TargetWeight, &rows);
-        let b = run(&with_cost, &bt, &SignalConfig::default(), Engine::TargetWeight, &rows);
+        let a = run(
+            &free,
+            &bt,
+            &SignalConfig::default(),
+            Engine::TargetWeight,
+            &rows,
+        );
+        let b = run(
+            &with_cost,
+            &bt,
+            &SignalConfig::default(),
+            Engine::TargetWeight,
+            &rows,
+        );
         assert_eq!(a.total_fees, 0.0);
         assert!(b.total_fees > 0.0, "应产生费用");
     }
@@ -1235,8 +1494,20 @@ mod tests {
         narrow.rebalance.band_pp = 1.0;
         let mut wide = AppConfig::default_config();
         wide.rebalance.band_pp = 12.0;
-        let a = run(&narrow, &bt, &SignalConfig::default(), Engine::TargetWeight, &rows);
-        let b = run(&wide, &bt, &SignalConfig::default(), Engine::TargetWeight, &rows);
+        let a = run(
+            &narrow,
+            &bt,
+            &SignalConfig::default(),
+            Engine::TargetWeight,
+            &rows,
+        );
+        let b = run(
+            &wide,
+            &bt,
+            &SignalConfig::default(),
+            Engine::TargetWeight,
+            &rows,
+        );
         assert!(
             a.trades.len() > b.trades.len(),
             "窄带 {} 应多于宽带 {}",
@@ -1250,44 +1521,106 @@ mod tests {
         let rows = load_main();
         let bt = BacktestConfig::default();
         let cfg = AppConfig::default_config();
-        let r = run(&cfg, &bt, &SignalConfig::default(), Engine::TargetWeight, &rows);
+        let r = run(
+            &cfg,
+            &bt,
+            &SignalConfig::default(),
+            Engine::TargetWeight,
+            &rows,
+        );
         assert!(r.cash_interest > 0.0, "闲置现金应有货币基金收益");
     }
 
     #[test]
-    fn 交易频率应符合中长线约束() {
-        // 用户可接受每月2-3次，即年均约36次以内
+    fn 交易频次应区分注资驱动与信号驱动并暴露与真实预算的错配() {
+        // 旧断言 <=36 次/年 而实测 3.4 次/年，上限宽松 10 倍，不具约束力；
+        // 且把年度注资的被动买入也算进"策略换手"。这里改为验证分解正确性，
+        // 并把与用户真实 10-20 次/年的错配固化为回归断言。
         let rows = load_main();
         let bt = BacktestConfig::default();
         let cfg = AppConfig::default_config();
-        let r = run(&cfg, &bt, &SignalConfig::default(), Engine::TargetWeight, &rows);
+        let r = run(
+            &cfg,
+            &bt,
+            &SignalConfig::default(),
+            Engine::TargetWeight,
+            &rows,
+        );
+        assert_eq!(
+            r.inflow_driven_trades + r.signal_driven_trades,
+            r.trades.len(),
+            "两类和应等于总笔数"
+        );
+        assert!(r.trades_per_year <= 36.0, "保留上限兜底");
+        let years = (r.monthly.last().unwrap().date - r.monthly.first().unwrap().date).num_days()
+            as f64
+            / 365.0;
+        let signal_per_year = r.signal_driven_trades as f64 / years;
         assert!(
-            r.trades_per_year <= 36.0,
-            "年均交易 {:.1} 次超出中长线约束",
-            r.trades_per_year
+            signal_per_year < cfg.backtest.annual_trade_budget_min as f64,
+            "纯信号交易 {:.2} 次/年应显著低于用户预算下限 {} 次/年；若信号口径已与实盘对齐请更新本断言",
+            signal_per_year,
+            cfg.backtest.annual_trade_budget_min
         );
     }
+
     #[test]
     fn 对照_趋势锚点与情绪锚点() {
+        // 原为无断言的打印型测试，SKILL.md 曾引用其输出（10.2~14.8 次/年）
+        // 论证实盘信号设计，但那用的是默认配置、与生效配置下 3.4 次/年差 3-4 倍。
+        // 改为带断言的回归测试：验证平滑降噪的单调性，不再作为文档数据来源。
         let cfg = AppConfig::default_config();
         let rows = load_main();
         let bt = BacktestConfig::spanning(&rows, 100_000.0, 50_000.0);
-        println!("\n{:<22} {:>9} {:>9} {:>8} {:>8} {:>9}", "信号模式", "XIRR", "回撤", "Sharpe", "Calmar", "年均交易");
+        let mut results = Vec::new();
         for (name, sc) in [
-            ("情绪锚(平滑1月)", SignalConfig { smooth_months: 1, ..SignalConfig::default() }),
+            (
+                "情绪锚(平滑1月)",
+                SignalConfig {
+                    smooth_months: 1,
+                    ..SignalConfig::default()
+                },
+            ),
             ("情绪锚(平滑3月)", SignalConfig::default()),
-            ("情绪锚(平滑6月)", SignalConfig { smooth_months: 6, ..SignalConfig::default() }),
+            (
+                "情绪锚(平滑6月)",
+                SignalConfig {
+                    smooth_months: 6,
+                    ..SignalConfig::default()
+                },
+            ),
             ("趋势锚+情绪倾斜", SignalConfig::trend_tilt()),
-            ("趋势锚(倾斜0)", SignalConfig { tilt_pp: 0.0, ..SignalConfig::trend_tilt() }),
+            (
+                "趋势锚(倾斜0)",
+                SignalConfig {
+                    tilt_pp: 0.0,
+                    ..SignalConfig::trend_tilt()
+                },
+            ),
         ] {
             let r = run(&cfg, &bt, &sc, Engine::TargetWeight, &rows);
-            println!("{:<22} {:>8.2}% {:>8.2}% {:>8.2} {:>8.2} {:>9.1}",
-                name, r.xirr*100.0, r.max_drawdown*100.0, r.risk.sharpe, r.risk.calmar, r.trades_per_year);
+            assert!(r.xirr.is_finite(), "{name} 的 XIRR 应有限");
+            assert!(
+                r.max_drawdown >= 0.0 && r.max_drawdown <= 1.0,
+                "{name} 回撤应合法"
+            );
+            results.push((name, r));
         }
-        for (name, e) in [("买入持有+年度再平衡", Engine::BuyHoldRebalanced), ("买入持有", Engine::BuyHold)] {
-            let r = run(&cfg, &bt, &SignalConfig::default(), e, &rows);
-            println!("{:<22} {:>8.2}% {:>8.2}% {:>8.2} {:>8.2} {:>9.1}",
-                name, r.xirr*100.0, r.max_drawdown*100.0, r.risk.sharpe, r.risk.calmar, r.trades_per_year);
-        }
+        // 平滑窗口增大不应增加交易频次（1月 >= 3月 >= 6月）
+        assert!(
+            results[0].1.trades_per_year >= results[1].1.trades_per_year
+                && results[1].1.trades_per_year >= results[2].1.trades_per_year,
+            "平滑窗口增大应单调降低换手: {:.1}/{:.1}/{:.1}",
+            results[0].1.trades_per_year,
+            results[1].1.trades_per_year,
+            results[2].1.trades_per_year
+        );
+        // 趋势锚与情绪锚必须是两个不同的策略
+        assert!(
+            (results[1].1.xirr - results[3].1.xirr).abs() > 1e-6,
+            "趋势锚与情绪锚不应产出完全相同的结果"
+        );
+        // 双口径回撤都应存在且有限
+        assert!(results[1].1.max_drawdown_account.is_finite());
     }
 }

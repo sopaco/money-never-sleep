@@ -45,7 +45,6 @@ pub fn xirr(flows: &[CashFlow]) -> Option<f64> {
         if f.abs() < 1e-9 {
             return Some(rate);
         }
-        // 数值导数
         let h = 1e-6;
         let d = (npv(rate + h) - f) / h;
         if d.abs() < 1e-12 {
@@ -98,6 +97,87 @@ pub fn max_drawdown(values: &[f64]) -> f64 {
     mdd
 }
 
+/// 带日期的回撤摘要（C2 实际回撤展示用）。
+#[derive(Debug, Clone, Copy)]
+pub struct DrawdownSummary {
+    /// 最大回撤（正小数）
+    pub max_dd: f64,
+    /// MaxDD 对应的峰值日与值
+    pub peak_date: NaiveDate,
+    pub peak_value: f64,
+    /// MaxDD 对应的谷值日与值
+    pub trough_date: NaiveDate,
+    pub trough_value: f64,
+    /// 全期最高点（可能与 MaxDD 峰值不同——回撤后创新高时）
+    pub all_time_peak: f64,
+    pub all_time_peak_date: NaiveDate,
+}
+
+/// 基于带日期的资产序列计算回撤摘要。少于 2 个点返回 None。
+///
+/// 谷值取「从峰值回撤最深」的点；全期峰值用于「当前距峰值距离」——
+/// 若曲线在深回撤后又创新高，两者会不同。
+pub fn drawdown_summary(series: &[(NaiveDate, f64)]) -> Option<DrawdownSummary> {
+    if series.len() < 2 {
+        return None;
+    }
+    let mut peak_value = series[0].1;
+    let mut peak_date = series[0].0;
+    let mut best = DrawdownSummary {
+        max_dd: 0.0,
+        peak_date,
+        peak_value,
+        trough_date: series[0].0,
+        trough_value: series[0].1,
+        all_time_peak: series[0].1,
+        all_time_peak_date: series[0].0,
+    };
+    for &(date, v) in series.iter().skip(1) {
+        if v > best.all_time_peak {
+            best.all_time_peak = v;
+            best.all_time_peak_date = date;
+        }
+        if v > peak_value {
+            peak_value = v;
+            peak_date = date;
+        } else if peak_value > 0.0 {
+            let dd = (peak_value - v) / peak_value;
+            if dd > best.max_dd {
+                best.max_dd = dd;
+                best.peak_date = peak_date;
+                best.peak_value = peak_value;
+                best.trough_date = date;
+                best.trough_value = v;
+            }
+        }
+    }
+    Some(best)
+}
+
+/// C1 台账流水（入金为正、出金为负）→ XIRR 输入流（本模块约定：入金为负、
+/// 流出为正），并追加当日终值（+现金+持市值，视同期末赎回）。
+///
+/// 台账与 XIRR 的符号约定相反并非失误：台账是「账本视角」（钱进钱包为正），
+/// XIRR 是「投资视角」（掏出钱包投进去为负、期末拿回来为正）。
+pub fn xirr_flows_from_ledger(
+    flows: &[(NaiveDate, f64)],
+    terminal_value: f64,
+    terminal_date: NaiveDate,
+) -> Vec<CashFlow> {
+    let mut out: Vec<CashFlow> = flows
+        .iter()
+        .map(|&(d, a)| CashFlow {
+            date: d,
+            amount: -a,
+        })
+        .collect();
+    out.push(CashFlow {
+        date: terminal_date,
+        amount: terminal_value,
+    });
+    out
+}
+
 pub fn mean(xs: &[f64]) -> f64 {
     if xs.is_empty() {
         return 0.0;
@@ -122,7 +202,13 @@ pub fn downside_dev(xs: &[f64], threshold: f64) -> f64 {
     }
     let sum: f64 = xs
         .iter()
-        .map(|x| if *x < threshold { (x - threshold).powi(2) } else { 0.0 })
+        .map(|x| {
+            if *x < threshold {
+                (x - threshold).powi(2)
+            } else {
+                0.0
+            }
+        })
         .sum();
     (sum / (xs.len() - 1) as f64).sqrt()
 }
@@ -150,8 +236,16 @@ pub fn risk_metrics(
     let dd = downside_dev(returns, rf_period);
     let ann = periods_per_year.sqrt();
     RiskMetrics {
-        sharpe: if sd > 0.0 { mean(&excess) / sd * ann } else { 0.0 },
-        sortino: if dd > 0.0 { mean(&excess) / dd * ann } else { 0.0 },
+        sharpe: if sd > 0.0 {
+            mean(&excess) / sd * ann
+        } else {
+            0.0
+        },
+        sortino: if dd > 0.0 {
+            mean(&excess) / dd * ann
+        } else {
+            0.0
+        },
         calmar: if max_dd > 0.0 { cagr / max_dd } else { 0.0 },
         volatility: sd * ann,
     }
@@ -173,7 +267,11 @@ impl Rng {
         x.wrapping_mul(0x2545F4914F6CDD1D)
     }
     pub fn below(&mut self, n: usize) -> usize {
-        if n == 0 { 0 } else { (self.next_u64() % n as u64) as usize }
+        if n == 0 {
+            0
+        } else {
+            (self.next_u64() % n as u64) as usize
+        }
     }
 }
 
@@ -251,8 +349,14 @@ mod tests {
     fn xirr_单笔投入翻倍一年应为百分之百() {
         // 用非闰年跨度（365天），与 XIRR 的 365 天惯例一致
         let flows = vec![
-            CashFlow { date: d(2021, 1, 1), amount: -100.0 },
-            CashFlow { date: d(2022, 1, 1), amount: 200.0 },
+            CashFlow {
+                date: d(2021, 1, 1),
+                amount: -100.0,
+            },
+            CashFlow {
+                date: d(2022, 1, 1),
+                amount: 200.0,
+            },
         ];
         let r = xirr(&flows).unwrap();
         assert!((r - 1.0).abs() < 1e-4, "期望约100%, 实际{}", r);
@@ -262,8 +366,14 @@ mod tests {
     fn xirr_采用365天惯例_闰年跨度略低于百分之百() {
         // 2020-01-01 -> 2021-01-01 实为 366 天，故 2^(365/366)-1 ≈ 99.62%
         let flows = vec![
-            CashFlow { date: d(2020, 1, 1), amount: -100.0 },
-            CashFlow { date: d(2021, 1, 1), amount: 200.0 },
+            CashFlow {
+                date: d(2020, 1, 1),
+                amount: -100.0,
+            },
+            CashFlow {
+                date: d(2021, 1, 1),
+                amount: 200.0,
+            },
         ];
         let r = xirr(&flows).unwrap();
         assert!((r - 0.99621).abs() < 1e-3, "实际{}", r);
@@ -272,8 +382,14 @@ mod tests {
     #[test]
     fn xirr_零收益应为零() {
         let flows = vec![
-            CashFlow { date: d(2020, 1, 1), amount: -100.0 },
-            CashFlow { date: d(2023, 1, 1), amount: 100.0 },
+            CashFlow {
+                date: d(2020, 1, 1),
+                amount: -100.0,
+            },
+            CashFlow {
+                date: d(2023, 1, 1),
+                amount: 100.0,
+            },
         ];
         assert!(xirr(&flows).unwrap().abs() < 1e-6);
     }
@@ -283,9 +399,18 @@ mod tests {
         // 期初10万，第2年末又投10万，期末25万。
         // 简单口径 (25/20)^(1/3)-1 ≈ 7.7%，但第二笔只投了1年，真实年化更高。
         let flows = vec![
-            CashFlow { date: d(2020, 1, 1), amount: -100_000.0 },
-            CashFlow { date: d(2022, 1, 1), amount: -100_000.0 },
-            CashFlow { date: d(2023, 1, 1), amount: 250_000.0 },
+            CashFlow {
+                date: d(2020, 1, 1),
+                amount: -100_000.0,
+            },
+            CashFlow {
+                date: d(2022, 1, 1),
+                amount: -100_000.0,
+            },
+            CashFlow {
+                date: d(2023, 1, 1),
+                amount: 250_000.0,
+            },
         ];
         let x = xirr(&flows).unwrap();
         let naive = (250_000.0_f64 / 200_000.0).powf(1.0 / 3.0) - 1.0;
@@ -295,8 +420,14 @@ mod tests {
     #[test]
     fn xirr_亏损应为负() {
         let flows = vec![
-            CashFlow { date: d(2020, 1, 1), amount: -100.0 },
-            CashFlow { date: d(2021, 1, 1), amount: 50.0 },
+            CashFlow {
+                date: d(2020, 1, 1),
+                amount: -100.0,
+            },
+            CashFlow {
+                date: d(2021, 1, 1),
+                amount: 50.0,
+            },
         ];
         assert!(xirr(&flows).unwrap() < 0.0);
     }
@@ -314,6 +445,69 @@ mod tests {
     }
 
     #[test]
+    fn 回撤摘要带日期且全期峰值独立于回撤峰值() {
+        // C2 验收样例：12000 → 10000 → 11000
+        // MaxDD = (12000-10000)/12000 = 16.7%；当前 11000 距全期峰值 8.3%
+        let s = [
+            (d(2026, 9, 1), 12_000.0),
+            (d(2026, 10, 1), 10_000.0),
+            (d(2026, 11, 1), 11_000.0),
+        ];
+        let sum = drawdown_summary(&s).unwrap();
+        assert!(
+            (sum.max_dd - 2_000.0 / 12_000.0).abs() < 1e-9,
+            "{}",
+            sum.max_dd
+        );
+        assert_eq!(sum.peak_date, d(2026, 9, 1));
+        assert_eq!(sum.trough_date, d(2026, 10, 1));
+        assert_eq!(sum.peak_value, 12_000.0);
+        assert_eq!(sum.trough_value, 10_000.0);
+        // 全期峰值 = 12000（未创新高）；当前距峰 = (12000-11000)/12000
+        assert_eq!(sum.all_time_peak, 12_000.0);
+        assert_eq!(sum.all_time_peak_date, d(2026, 9, 1));
+    }
+
+    #[test]
+    fn 回撤摘要_深回撤后创新高时全期峰值为新峰() {
+        let s = [
+            (d(2026, 1, 1), 100.0),
+            (d(2026, 2, 1), 50.0),  // MaxDD 50%
+            (d(2026, 3, 1), 150.0), // 新高
+        ];
+        let sum = drawdown_summary(&s).unwrap();
+        assert!((sum.max_dd - 0.5).abs() < 1e-9);
+        assert_eq!(sum.peak_date, d(2026, 1, 1));
+        assert_eq!(sum.trough_date, d(2026, 2, 1));
+        assert_eq!(sum.all_time_peak, 150.0);
+        assert_eq!(sum.all_time_peak_date, d(2026, 3, 1));
+    }
+
+    #[test]
+    fn 回撤摘要不足两个数据点返回空() {
+        assert!(drawdown_summary(&[(d(2026, 1, 1), 1.0)]).is_none());
+        assert!(drawdown_summary(&[]).is_none());
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn 台账流水转XIRR符号约定正确() {
+        // 台账：期初 +10000（D0）、入金 +5000（D+30）；终值 16000（D+90）。
+        // XIRR 视角：投出 -10000、-5000，期末拿回 +16000 → 盈利为正。
+        let ledger = vec![(d(2026, 1, 1), 10_000.0), (d(2026, 1, 31), 5_000.0)];
+        let flows = xirr_flows_from_ledger(&ledger, 16_000.0, d(2026, 4, 1));
+        assert_eq!(flows.len(), 3);
+        assert_eq!(flows[0].amount, -10_000.0);
+        assert_eq!(flows[1].amount, -5_000.0);
+        assert_eq!(flows[2].amount, 16_000.0);
+        let x = xirr(&flows).unwrap();
+        assert!(x > 0.0, "投入15000收回16000应为正收益，实际 {}", x);
+        // 亏钱则应为负
+        let flows2 = xirr_flows_from_ledger(&ledger, 12_000.0, d(2026, 4, 1));
+        assert!(xirr(&flows2).unwrap() < 0.0);
+    }
+
+    #[test]
     fn 下行标准差只统计亏损侧() {
         // 全为正收益时下行偏离为0
         assert_eq!(downside_dev(&[0.05, 0.03, 0.02], 0.0), 0.0);
@@ -325,7 +519,12 @@ mod tests {
         // 收益偏正、少量小幅回调 → 下行风险小于总波动
         let rets = vec![0.05, 0.06, -0.01, 0.07, 0.04, -0.005, 0.05];
         let m = risk_metrics(&rets, 12.0, 0.0, 0.30, 0.05);
-        assert!(m.sortino > m.sharpe, "sortino={} sharpe={}", m.sortino, m.sharpe);
+        assert!(
+            m.sortino > m.sharpe,
+            "sortino={} sharpe={}",
+            m.sortino,
+            m.sharpe
+        );
     }
 
     #[test]
@@ -336,7 +535,9 @@ mod tests {
 
     #[test]
     fn bootstrap_可复现且数量正确() {
-        let rets: Vec<f64> = (0..60).map(|i| if i % 5 == 0 { -0.02 } else { 0.01 }).collect();
+        let rets: Vec<f64> = (0..60)
+            .map(|i| if i % 5 == 0 { -0.02 } else { 0.01 })
+            .collect();
         let a = block_bootstrap(&rets, 6, 50, 12.0, 42);
         let b = block_bootstrap(&rets, 6, 50, 12.0, 42);
         assert_eq!(a.len(), 50);

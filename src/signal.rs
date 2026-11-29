@@ -16,7 +16,7 @@
 //! 与 CNN API 格式脱耦；历史不足时逐级降级（见 `DecisionSignal::note`）。
 
 use crate::config::AppConfig;
-use chrono::{Datelike, NaiveDate};
+use chrono::{Datelike, Duration, NaiveDate};
 
 /// 快照表中按日期取的 (日期, 原始分数) 记录，升序
 pub type ScoreHistory = Vec<(NaiveDate, f64)>;
@@ -54,17 +54,18 @@ pub struct DecisionSignal {
 /// 按"缺失即跳过"处理，避免节假日清空信号）。
 fn smoothed_at(series: &[(NaiveDate, f64)], window: usize) -> f64 {
     if window <= 1 {
-        return series
-            .last()
-            .map(|(_, s)| *s)
-            .unwrap_or(0.0);
+        return series.last().map(|(_, s)| *s).unwrap_or(0.0);
     }
     let lo = series.len().saturating_sub(window);
     let slice = &series[lo..];
     // 窗口跨日历缺口时只取最近 window 天内（含缺口跳过）
     if let Some(&(last_date, _)) = series.last() {
         let cutoff = last_date - chrono::Duration::days(window as i64 - 1);
-        let slice: ScoreHistory = slice.iter().filter(|(d, _)| *d >= cutoff).cloned().collect();
+        let slice: ScoreHistory = slice
+            .iter()
+            .filter(|(d, _)| *d >= cutoff)
+            .cloned()
+            .collect();
         if !slice.is_empty() {
             return slice.iter().map(|(_, s)| s).sum::<f64>() / slice.len() as f64;
         }
@@ -97,8 +98,15 @@ pub fn compute(
     let smooth_w = r.signal_smooth_days.max(1) as usize;
     let confirm_d = r.zone_confirm_days.max(1) as usize;
 
-    // 完整序列 = 历史 + 今天
+    // 完整序列 = 历史 + 今天。
+    // 防御：生产路径先 `save_fear_greed_snapshot` 再读历史，history 末尾
+    // 可能已含今天的记录——若直接追加会重复计数（今天的原始值在 7 天平滑
+    // 窗口里占 2/7 而非 1/7 权重，削弱平滑、放大单日毛刺）。这里改为
+    // **替换**为最新值，保证"今天"只计一次且取最新数据。
     let mut series = history.clone();
+    if series.last().map(|(d, _)| *d) == Some(today) {
+        series.pop();
+    }
     series.push((today, today_raw));
     // 供平滑/确认使用的近期窗口（原始分数，升序，含今天）
     let window_today = smoothed_at(&series, smooth_w);
@@ -215,7 +223,8 @@ pub fn compute(
             6 => "周六",
             _ => "周日",
         };
-        note.push_str(&format!("；今天是{}，非决策日（决策日=每周{}），只出观察报告",
+        note.push_str(&format!(
+            "；今天是{}，非决策日（决策日=每周{}），只出观察报告",
             name,
             match r.decision_weekday {
                 1 => "一",
@@ -225,7 +234,8 @@ pub fn compute(
                 5 => "五",
                 6 => "六",
                 _ => "日",
-            }));
+            }
+        ));
     }
 
     DecisionSignal {
@@ -241,6 +251,20 @@ pub fn compute(
         samples_used,
         note,
     }
+}
+
+/// 下一个决策日（严格在未来）。`decision_weekday = 0`（每天决策）没有
+/// "下一个"的概念，返回 None。今天就是决策日时返回下周同一天。
+///
+/// 观察版报告与 GUI 的"本周结论"都用它，保证两处的日期数学只有一份。
+pub fn next_decision_day(today: NaiveDate, decision_weekday: u32) -> Option<NaiveDate> {
+    if decision_weekday == 0 || decision_weekday > 7 {
+        return None;
+    }
+    let today_idx = today.weekday().num_days_from_monday() as u32 + 1; // 周一=1
+    let delta = (decision_weekday + 7 - today_idx) % 7;
+    let delta = if delta == 0 { 7 } else { delta };
+    Some(today + Duration::days(delta as i64))
 }
 
 #[cfg(test)]
@@ -302,7 +326,12 @@ mod tests {
         assert!((s2.effective_score - 20.0).abs() < 1e-6);
 
         // 场景3：连续 2 天 → 仍未确认，且旧区间稳定可持续
-        let s3 = dsi(&c, 20.0, &[25.0, 20.0, 50.0, 50.0, 50.0, 50.0, 50.0, 50.0], today);
+        let s3 = dsi(
+            &c,
+            20.0,
+            &[25.0, 20.0, 50.0, 50.0, 50.0, 50.0, 50.0, 50.0],
+            today,
+        );
         assert!(!s3.confirmed);
         assert_eq!(s3.effective_zone, "中性");
     }
@@ -316,7 +345,10 @@ mod tests {
         // 原始值 50↔30 交替，无任何连续 2 天的区间
         let s = dsi(&c, 35.0, &[50.0, 30.0, 50.0, 30.0], today);
         assert!(!s.confirmed);
-        assert_eq!(s.effective_zone, "恐慌", "无稳定区间时按平滑值(=当日35)执行");
+        assert_eq!(
+            s.effective_zone, "恐慌",
+            "无稳定区间时按平滑值(=当日35)执行"
+        );
         assert!(s.note.contains("无连续"));
     }
 
@@ -332,6 +364,31 @@ mod tests {
             "决策分数应落于旧区间「中性」[45,55): {}",
             s.effective_score
         );
+    }
+
+    #[test]
+    fn 同日已落库的快照不应被重复计数() {
+        // 生产路径：先 save_fear_greed_snapshot 再读历史 → history 末尾已含今天。
+        // 修复前 series 会变成 [50×6, 20, 20]，今天的毛刺占 2/7 权重（均值 41.4），
+        // 削弱平滑；修复后替换为最新值 → [50×6, 20]，均值 45.71（与单日毛刺测试一致）。
+        let c = cfg(); // smooth=7
+        let today = NaiveDate::from_ymd_opt(2026, 11, 5).unwrap();
+        let mut history: ScoreHistory = (1..=6).map(|i| (day(today, i), 50.0)).collect();
+        history.push((today, 20.0)); // 今天已落库
+        let s = compute(&c, 20.0, &history, today);
+        assert_eq!(s.samples_used, 7, "今天只应计一次");
+        assert!((s.smoothed_score - (20.0 + 50.0 * 6.0) / 7.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn 同日落库值过期时以最新抓取值替换() {
+        // 早上 report 落库 30，下午 CNN 更新为 20 → 以 20 为准（替换而非并存）
+        let c = cfg();
+        let today = NaiveDate::from_ymd_opt(2026, 11, 5).unwrap();
+        let mut history: ScoreHistory = (1..=6).map(|i| (day(today, i), 50.0)).collect();
+        history.push((today, 30.0));
+        let s = compute(&c, 20.0, &history, today);
+        assert!((s.smoothed_score - (20.0 + 50.0 * 6.0) / 7.0).abs() < 1e-6);
     }
 
     #[test]
@@ -385,5 +442,33 @@ mod tests {
         // 缺口10天: 今天 40 在 cutoff(=-6) 内，历史全在窗口外
         assert_eq!(s.samples_used, 1);
         assert_eq!(s.smoothed_zone, "恐慌", "窗口内只剩今天的40，应为恐慌区间");
+    }
+
+    #[test]
+    fn 下一个决策日_非决策日往后数() {
+        // 2026-11-02 是周一，决策日=周五 → 11-06
+        let monday = NaiveDate::from_ymd_opt(2026, 11, 2).unwrap();
+        assert_eq!(
+            next_decision_day(monday, 5),
+            Some(NaiveDate::from_ymd_opt(2026, 11, 6).unwrap())
+        );
+    }
+
+    #[test]
+    fn 下一个决策日_当天就是决策日则取下周() {
+        // 2026-11-06 是周五且决策日=周五 → 下一个决策日是 11-13
+        let friday = NaiveDate::from_ymd_opt(2026, 11, 6).unwrap();
+        assert_eq!(
+            next_decision_day(friday, 5),
+            Some(NaiveDate::from_ymd_opt(2026, 11, 13).unwrap())
+        );
+    }
+
+    #[test]
+    fn 下一个决策日_每天决策时无下一个() {
+        let today = NaiveDate::from_ymd_opt(2026, 11, 2).unwrap();
+        assert_eq!(next_decision_day(today, 0), None);
+        // 越界值与 0 同等对待：拿不到可信日期就不给
+        assert_eq!(next_decision_day(today, 8), None);
     }
 }
