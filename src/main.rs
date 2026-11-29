@@ -2058,6 +2058,19 @@ fn cmd_config_params() -> Result<()> {
     println!("    注: 自动否决买入在长期上行资产池上期望为负，故本功能不拦截。");
     println!("        详见 docs/guardrail-experiment-2026-11-08.md");
     println!();
+    println!("  【市场雷达】管家主动播报外部事件与行情（只做背景，不参与买卖决策）");
+    println!("    butler.market_enabled           是否抓取外部新闻与指数 (默认: true)");
+    println!("    butler.market_interval_minutes  抓取间隔分钟，30–720 (默认: 120)");
+    println!(
+        "    butler.market_brief_times       每日简报时刻，逗号分隔 HH:MM (默认: 08:10,20:40)"
+    );
+    println!("    butler.market_alert_threshold   突发提醒阈值 0.3–1.5 (默认: 0.85)");
+    println!("    butler.market_brief_threshold   进入简报的最低分 0.2–1.5 (默认: 0.60)");
+    println!("    butler.market_daily_cap         市场类提醒每天上限 (默认: 2)，与纪律提醒分开计");
+    println!("    butler.market_weekly_cap        市场类提醒每周滚动上限 (默认: 8)");
+    println!("    butler.market_min_gap_minutes   两条市场提醒的最小间隔 (默认: 30)");
+    println!("    查看当前结果: `mns-butler news`（`--why` 看打分，`--fetch` 立刻抓一次）");
+    println!();
     println!("用法示例:");
     println!(
         "  mns backtest                           # 实盘审计：有效性检验 + 牛熊分段 + 账户镜像"

@@ -53,6 +53,7 @@ use money_never_sleep::butler::orchestrator::{
     self, AccountFacts, AgentInitOutcome, AgentInitRecord, Notice, agent_init_backoff,
     append_init_record,
 };
+use money_never_sleep::butler::radar;
 use money_never_sleep::butler::review::{self, ReviewRef, ReviewReport};
 use money_never_sleep::butler::schedule;
 use money_never_sleep::butler::talk;
@@ -129,6 +130,21 @@ async fn run() -> Result<()> {
     let (review_tx, mut review_rx) = tokio::sync::mpsc::unbounded_channel::<ReviewOutcome>();
     let review_busy = Arc::new(AtomicBool::new(false));
 
+    // 市场雷达：抓取 + 打分在独立任务里跑（网络可能几十秒），结果回主线程
+    // 再走同一本 ledger 与频控。它不碰账本，因此不需要阻塞线程池。
+    let (radar_tx, mut radar_rx) = tokio::sync::mpsc::unbounded_channel::<RadarOutcome>();
+    let radar_busy = Arc::new(AtomicBool::new(false));
+
+    // 三条后台任务的句柄打一包，主循环与它调用的两个函数共用同一份引用。
+    let background = Background {
+        init_busy: &init_busy,
+        init_tx: &init_tx,
+        review_busy: &review_busy,
+        review_tx: &review_tx,
+        radar_busy: &radar_busy,
+        radar_tx: &radar_tx,
+    };
+
     // P4：管家会话归本进程。窗口只是投影——挂上拿快照、断开即 detach，
     // 广播没人收就丢弃，回合照常收完落盘。
     let mut chat = ChatState::new(listener);
@@ -160,7 +176,10 @@ async fn run() -> Result<()> {
             attempt.as_ref(),
         );
         let agenda = match Butler::load() {
-            Ok(butler) => agenda::next(now, &butler, review.as_ref()),
+            Ok(butler) => {
+                let radar = radar::next_fetch(now, &radar::RadarConfig::load());
+                agenda::next_with_radar(now, &butler, review.as_ref(), radar)
+            }
             Err(error) => {
                 eprintln!("mns-butlerd: 管家状态读取失败：{error:#}");
                 None
@@ -185,18 +204,7 @@ async fn run() -> Result<()> {
                     finish(&mut chat, &runtime, agent_events).await;
                     return Ok(());
                 };
-                if handle_event(
-                    event,
-                    &mut chat,
-                    &mut link,
-                    &runtime,
-                    &init_busy,
-                    &init_tx,
-                    &review_busy,
-                    &review_tx,
-                )
-                .await
-                {
+                if handle_event(event, &mut chat, &mut link, &runtime, &background).await {
                     finish(&mut chat, &runtime, agent_events).await;
                     return Ok(());
                 }
@@ -226,6 +234,11 @@ async fn run() -> Result<()> {
             Some(outcome) = review_rx.recv() => {
                 deliver_review(outcome, &mut chat, &mut link, &runtime).await;
             }
+            // 雷达抓取完：打分、判定、投递。抓取失败也要清 `busy`，否则
+            // 一次网络故障会把雷达永久卡住。
+            Some(outcome) = radar_rx.recv() => {
+                deliver_radar(outcome, &mut chat, &mut link, &runtime).await;
+            }
             _ = shutdown_requested() => {
                 // 主动告别：GUI 立刻知道判定权回到自己手里，不用等连接 EOF。
                 link.send(&Signal::Bye);
@@ -244,17 +257,7 @@ async fn run() -> Result<()> {
                 if let Some(due) = due
                     && Local::now() >= due.at
                 {
-                    wake(
-                        &mut chat,
-                        &mut link,
-                        &runtime,
-                        due.source,
-                        &init_busy,
-                        &init_tx,
-                        &review_busy,
-                        &review_tx,
-                    )
-                    .await;
+                    wake(&mut chat, &mut link, &runtime, due.source, &background).await;
                 }
             }
         }
@@ -271,16 +274,27 @@ fn until(now: DateTime<Local>, at: DateTime<Local>) -> Duration {
     Duration::from_millis(wait.num_milliseconds().min(MAX_SLEEP.as_millis() as i64) as u64)
 }
 
+/// 三条后台任务（agent-init / 每日巡检 / 市场雷达）的句柄。
+///
+/// 每个任务都只有两样东西：一个「正在跑」标志，和一个结果回传通道。它们
+/// 总是成组出现，打包只是让 [`handle_event`] 与 [`wake`] 不必背十个参数；
+/// 行为与逐个传引用完全一致。
+struct Background<'a> {
+    init_busy: &'a Arc<AtomicBool>,
+    init_tx: &'a UnboundedSender<()>,
+    review_busy: &'a Arc<AtomicBool>,
+    review_tx: &'a UnboundedSender<ReviewOutcome>,
+    radar_busy: &'a Arc<AtomicBool>,
+    radar_tx: &'a UnboundedSender<RadarOutcome>,
+}
+
 /// 处理一条事件。返回 `true` 表示该退出（仅 `Shutdown`）。
 async fn handle_event(
     event: ipc::Event,
     chat: &mut ChatState,
     link: &mut GuiLink,
     runtime: &ChatRuntime,
-    init_busy: &Arc<AtomicBool>,
-    init_tx: &UnboundedSender<()>,
-    review_busy: &Arc<AtomicBool>,
-    review_tx: &UnboundedSender<ReviewOutcome>,
+    bg: &Background<'_>,
 ) -> bool {
     match event {
         ipc::Event::Signal(_, Signal::Wake { ledger }) => {
@@ -288,17 +302,7 @@ async fn handle_event(
                 Some(id) => WakeSource::Ledger { id },
                 None => WakeSource::Scheduled,
             };
-            wake(
-                chat,
-                link,
-                runtime,
-                source,
-                init_busy,
-                init_tx,
-                review_busy,
-                review_tx,
-            )
-            .await;
+            wake(chat, link, runtime, source, bg).await;
         }
         ipc::Event::Signal(_, Signal::RequestBrief) => {
             // 宿主不在本进程里跑，托盘数字只能问这里要。读快照是阻塞调用，
@@ -415,18 +419,21 @@ async fn wake(
     link: &mut GuiLink,
     runtime: &ChatRuntime,
     source: WakeSource,
-    init_busy: &Arc<AtomicBool>,
-    init_tx: &UnboundedSender<()>,
-    review_busy: &Arc<AtomicBool>,
-    review_tx: &UnboundedSender<ReviewOutcome>,
+    bg: &Background<'_>,
 ) {
     // 每日巡检不是「确定性判定」：它要主动跑一遍复盘，有自己的结果投递。
     // 拦住它，别让下面的内核把「今天是巡检日」误当成一句可说的话。
     if let WakeSource::DailyReview { id } = &source {
         let date = id.strip_prefix("review:").unwrap_or_default().to_owned();
         if !date.is_empty() {
-            spawn_daily_review(date, review_busy, review_tx);
+            spawn_daily_review(date, bg.review_busy, bg.review_tx);
         }
+        return;
+    }
+    // 市场雷达同理：它先抓网、再打分，判定在结果回来之后做（同一本
+    // ledger、同一套静音与额度），这里只负责起任务。
+    if let WakeSource::MarketRadar { .. } = &source {
+        spawn_radar(bg.radar_busy, bg.radar_tx);
         return;
     }
     // GUI 可能在我们上次发送之后重启过：先确认连接，既是重连也是 Hello。
@@ -496,7 +503,7 @@ async fn wake(
                 )
                 && schedule::gate(&butler.state.policy, &butler.state.ledger, now).is_ok() =>
         {
-            spawn_agent_init(init_busy, init_tx);
+            spawn_agent_init(bg.init_busy, bg.init_tx);
         }
         _ => {}
     }
@@ -529,6 +536,37 @@ fn spawn_agent_init(busy: &Arc<AtomicBool>, done: &UnboundedSender<()>) {
 struct ReviewOutcome {
     date: String,
     result: Result<ReviewReport, String>,
+}
+
+/// 一轮雷达抓取的结果。抓取本身失败不是错误：没有新事件就该沉默。
+struct RadarOutcome {
+    report: radar::RefreshReport,
+}
+
+/// 起一次雷达抓取。`busy` 保证同一时刻最多一轮：网络慢时不该叠第二条
+/// 抓取任务，也不该让 agenda 反复触发。
+fn spawn_radar(busy: &Arc<AtomicBool>, done: &UnboundedSender<RadarOutcome>) {
+    // 关掉雷达后，agenda 可能还留着一条已经排好的雷达票（用户就在那一刻
+    // 点的开关）。先看配置再起任务：关闭状态下不该再抓一轮，也不该写文件。
+    let config = radar::RadarConfig::load();
+    if !config.enabled {
+        return;
+    }
+    if busy.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let busy = busy.clone();
+    let done = done.clone();
+    tokio::spawn(async move {
+        let now = Local::now();
+        // 先落一个「已尝试」占位：抓取最多几十秒，这段时间里 agenda 若仍按
+        // 「从没抓过」算，会在同一秒内反复排出一张立刻该抓的票，把主循环
+        // 打成忙等。抓完再用真实结果覆盖。
+        radar::record_attempt(now, false);
+        let report = radar::refresh(now, &config).await;
+        busy.store(false, Ordering::SeqCst);
+        let _ = done.send(RadarOutcome { report });
+    });
 }
 
 /// 起一次每日巡检。`busy` 保证同一时刻最多一轮：巡检要跑几分钟，
@@ -567,7 +605,16 @@ async fn run_daily_review(date: &str) -> Result<ReviewReport, String> {
         .map_err(|error| format!("巡检 CLI 任务失败：{error}"))??;
 
     let weekday = review::weekday_text(date);
-    let goal = routine::daily_review_prompt(date, &weekday, &today_report, None);
+    // 巡检前顺手抓一次外部环境：失败不阻断巡检，环境块会写「今日未取到」。
+    let radar_config = radar::RadarConfig::load();
+    let _ = tokio::time::timeout(
+        Duration::from_secs(45),
+        radar::refresh(Local::now(), &radar_config),
+    )
+    .await;
+    let env = radar::environment_block(radar::MAX_BRIEF_ITEMS);
+    let goal =
+        routine::daily_review_prompt_with_env(date, &weekday, &today_report, None, env.as_deref());
 
     let (handle, mut events) = money_never_sleep::agent::start_runtime();
     if handle
@@ -593,7 +640,7 @@ async fn run_daily_review(date: &str) -> Result<ReviewReport, String> {
     })?;
     // 先取结构化结论，再清洗正文：`validate_talk` 会把围栏剥掉。
     let decision = money_never_sleep::agent::extract_decision(&raw);
-    let cleaned = talk::validate_talk(&raw).map_err(|error| format!("回答没过校验：{error}"))?;
+    let cleaned = talk::validate_review(&raw).map_err(|error| format!("回答没过校验：{error}"))?;
     let cleaned = cleaned.trim().to_owned();
     if cleaned.is_empty() || cleaned == "无" || cleaned == "无。" {
         return Err("巡检没有给出结论".to_owned());
@@ -761,6 +808,90 @@ async fn deliver_review(
             chat.apply(effects, runtime);
         }
     }
+}
+
+/// 雷达抓取后的落地：打分审计 → 判定 → 投递。
+///
+/// 判定仍走 `schedule::decide`（同一本 ledger、同一套静音与额度），只是
+/// 市场类由头有独立额度。模型不参与「说不说」，横幅文案由模板生成。
+async fn deliver_radar(
+    outcome: RadarOutcome,
+    chat: &mut ChatState,
+    link: &mut GuiLink,
+    runtime: &ChatRuntime,
+) {
+    let now = Local::now();
+    let config = radar::RadarConfig::load();
+    // 抓取在飞的时候用户关掉了雷达：结果照常丢，但不再写审计、不再开口。
+    if !config.enabled {
+        return;
+    }
+    if !outcome.report.errors.is_empty() {
+        eprintln!(
+            "mns-butlerd: 雷达部分源失败：{}",
+            outcome.report.errors.join("；")
+        );
+    }
+
+    // 审计：每轮只记分数最高的几条，`mns-butler news --why` 可复算。
+    let mut top = radar::evaluate(now);
+    top.truncate(5);
+    for (item, mut score) in top {
+        score.tier = radar::tier_for(score.total, &config);
+        let label = match score.tier {
+            radar::Tier::Alert => "alert",
+            radar::Tier::Brief => "brief",
+            radar::Tier::None => "silent",
+        };
+        radar::record_scored(&radar::ScoredEvent {
+            at: now,
+            item,
+            score,
+            outcome: label.to_owned(),
+            note: String::new(),
+        });
+    }
+
+    // 只在锁内做「读-判定-记账」，锁不跨 await。
+    let mut chosen: Option<SpeakCandidate> = None;
+    {
+        let _guard = writer_lock();
+        let mut butler = match Butler::load() {
+            Ok(butler) => butler,
+            Err(error) => {
+                eprintln!("mns-butlerd: 雷达判定读取管家状态失败：{error:#}");
+                return;
+            }
+        };
+        let rows = radar::candidates(now, &config, &butler.state.policy, &butler.state.ledger);
+        if rows.is_empty() {
+            return;
+        }
+        match schedule::decide(&rows, now, &butler.state.policy, &butler.state.ledger) {
+            SpeakDecision::Speak(candidate) => {
+                butler.state.ledger.record(now, &candidate);
+                butler.state.ledger.trim(now, 30);
+                if let Err(error) = butler.save_state() {
+                    eprintln!("mns-butlerd: 雷达账本保存失败：{error:#}");
+                }
+                chosen = Some(candidate);
+            }
+            SpeakDecision::Silent(reason) => {
+                eprintln!("mns-butlerd: 雷达本轮沉默：{}", reason.label());
+            }
+        }
+    }
+
+    let Some(candidate) = chosen else {
+        return;
+    };
+    if let Err(error) = orchestrator::enqueue_notice(now, &candidate) {
+        eprintln!("mns-butlerd: 雷达通知写入失败：{error:#}");
+    }
+    if let Err(error) = orchestrator::enqueue_pending(now, &candidate) {
+        eprintln!("mns-butlerd: 雷达待投递写入失败：{error:#}");
+    }
+    chat.drain_pending(link, runtime).await;
 }
 
 /// 一轮完整的主动开口。

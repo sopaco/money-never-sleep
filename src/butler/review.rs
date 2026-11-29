@@ -301,10 +301,9 @@ pub fn schedule(
 
     let mut at = local_at(today, hour, minute).unwrap_or(now).max(now);
     // 当天失败过：等退避时刻，别把失败立刻重排成第二轮。
-    if let Some(attempt) = attempt.filter(|attempt| attempt.date == today_text && attempt.failures > 0)
-        && let Some(retry_at) = Local
-            .timestamp_millis_opt(attempt.retry_at_ms)
-            .single()
+    if let Some(attempt) =
+        attempt.filter(|attempt| attempt.date == today_text && attempt.failures > 0)
+        && let Some(retry_at) = Local.timestamp_millis_opt(attempt.retry_at_ms).single()
     {
         at = at.max(retry_at);
     }

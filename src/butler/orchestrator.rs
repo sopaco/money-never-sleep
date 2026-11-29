@@ -89,6 +89,24 @@ pub struct AccountFacts {
     /// 冒充当天结论。
     #[serde(default)]
     pub data_date: Option<String>,
+    /// 情绪刻度。只决定目标仓位档位，不是买卖理由；语言层引用时必须带
+    /// 「样本数/是否确认」，且不得据此给买卖点。
+    #[serde(default)]
+    pub sentiment: Option<SentimentFacts>,
+}
+
+/// 从 `Snapshot.signal` 搬过来的情绪摘要。
+///
+/// 只保留会话里真正会念到的几个数：今日原始分与区间、平滑分与区间、
+/// 是否确认、样本数。`effective_*` 是决策口径，账本事实里不再重复。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SentimentFacts {
+    pub raw_score: f64,
+    pub raw_zone: String,
+    pub smoothed_score: f64,
+    pub effective_zone: String,
+    pub confirmed: bool,
+    pub samples_used: usize,
 }
 
 /// 计划里的一条腿。金额已由 `PlanView` 算好，这里只做搬运。
@@ -162,6 +180,14 @@ impl AccountFacts {
             plan_blocked: snapshot.plan_blocked.clone(),
             next_decision_day: snapshot.next_decision_day.map(|day| day.to_string()),
             data_date: Some(snapshot.as_of.to_string()),
+            sentiment: snapshot.signal.as_ref().map(|signal| SentimentFacts {
+                raw_score: signal.raw_score,
+                raw_zone: signal.raw_zone.clone(),
+                smoothed_score: signal.smoothed_score,
+                effective_zone: signal.effective_zone.clone(),
+                confirmed: signal.confirmed,
+                samples_used: signal.samples_used,
+            }),
         }
     }
 
@@ -819,6 +845,10 @@ impl Butler {
             state.policy.dedupe_days = policy.dedupe_days.max(1);
             state.policy.quiet_start_hour = policy.quiet_start_hour.min(23);
             state.policy.quiet_end_hour = policy.quiet_end_hour.min(24);
+            state.policy.market_daily_cap = policy.market_daily_cap.max(1);
+            state.policy.market_weekly_cap =
+                policy.market_weekly_cap.max(state.policy.market_daily_cap);
+            state.policy.market_min_gap_minutes = policy.market_min_gap_minutes.max(5);
         }
         Ok(Self {
             state,

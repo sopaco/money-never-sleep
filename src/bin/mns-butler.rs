@@ -12,6 +12,7 @@ use chrono::{Local, NaiveDate, NaiveDateTime};
 use clap::{Parser, Subcommand};
 use money_never_sleep::butler::events;
 use money_never_sleep::butler::orchestrator::{self, agent_init_backoff};
+use money_never_sleep::butler::radar;
 use money_never_sleep::butler::tasks::{
     ButlerTask, MAX_ACTIVE, MAX_NEW_PER_DAY, TaskKind, TaskOrigin, TaskVerdict,
 };
@@ -79,6 +80,15 @@ enum Command {
     },
     /// 查看出站通知队列（最近 20 条）
     Outbox,
+    /// 查看外部事件库与这一轮的打分（市场雷达）
+    News {
+        /// 立刻抓一次（联网）；不带此参数只读本地事件库
+        #[arg(long)]
+        fetch: bool,
+        /// 显示打分明细与「说了/没说」的原因
+        #[arg(long)]
+        why: bool,
+    },
     /// 关闭主动开口：唤醒与自整理照常，只是不再产生通知
     Mute,
     /// 恢复主动开口
@@ -129,6 +139,7 @@ fn run() -> Result<()> {
         Command::Tasks => list_tasks(),
         Command::Task { action } => task(action),
         Command::Outbox => outbox(),
+        Command::News { fetch, why } => news(fetch, why),
         Command::Mute => set_proactive(false),
         Command::Unmute => set_proactive(true),
     }
@@ -672,6 +683,123 @@ fn outbox() -> Result<()> {
         .collect();
     for line in lines.drain(lines.len().saturating_sub(20)..) {
         println!("{line}");
+    }
+    Ok(())
+}
+
+fn news(fetch: bool, why: bool) -> Result<()> {
+    let config = radar::RadarConfig::load();
+    if fetch {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .context("构建 tokio runtime 失败")?;
+        let report = runtime.block_on(radar::refresh(Local::now(), &config));
+        println!(
+            "抓取：{} 条，新入库 {} 条，行情{}",
+            report.fetched,
+            report.new_items,
+            if report.market_ok {
+                "已更新"
+            } else {
+                "未取到"
+            }
+        );
+        if !report.errors.is_empty() {
+            println!("部分源失败：{}", report.errors.join("；"));
+        }
+    }
+
+    println!(
+        "市场雷达：{}（间隔 {} 分钟，简报 {}，突发阈值 {:.2}）",
+        if config.enabled {
+            "已开启"
+        } else {
+            "已关闭"
+        },
+        config.interval_minutes,
+        config
+            .brief_minutes
+            .iter()
+            .map(|slot| format!("{:02}:{:02}", slot / 60, slot % 60))
+            .collect::<Vec<_>>()
+            .join(","),
+        config.alert_threshold
+    );
+    match radar::last_attempt() {
+        Some((at, ok)) => println!(
+            "上次抓取：{}（{}）",
+            at.format("%m-%d %H:%M"),
+            if ok { "成功" } else { "失败" }
+        ),
+        None => println!("上次抓取：从未"),
+    }
+    if let Some(line) = radar::market_line() {
+        println!("{line}");
+    }
+
+    let now = Local::now();
+    let rows = radar::evaluate(now);
+    if rows.is_empty() {
+        println!(
+            "事件库为空（{}）。抓取一次：mns-butler news --fetch",
+            radar::items_path().display()
+        );
+        return Ok(());
+    }
+
+    println!("\n最近 48 小时事件（按分数倒序，最多 12 条）：");
+    for (item, score) in rows.iter().take(12) {
+        let tier = radar::tier_for(score.total, &config);
+        let tier_label = match tier {
+            radar::Tier::Alert => "突发",
+            radar::Tier::Brief => "简报",
+            radar::Tier::None => "不入",
+        };
+        println!(
+            "- [{tier_label} {:.2}] {}（{}，{}）",
+            score.total, item.title, item.source, item.published_at
+        );
+        println!(
+            "  类别 {} · 影响腿 {} · {}",
+            score.category,
+            if score.legs.is_empty() {
+                "—".to_owned()
+            } else {
+                score.legs.join("/")
+            },
+            item.url
+        );
+        if why {
+            println!("  打分：{}", score.reasons.join("；"));
+        }
+    }
+
+    if why {
+        let butler = Butler::load()?;
+        let cutoff = now - chrono::Duration::days(7);
+        println!("\n最近 7 天市场类开口：");
+        let mut any = false;
+        for record in &butler.state.ledger.records {
+            if record.at >= cutoff && record.reason.is_market() {
+                any = true;
+                println!(
+                    "  {} {} · {}",
+                    record.at.format("%m-%d %H:%M"),
+                    record.reason.label(),
+                    record.trigger
+                );
+            }
+        }
+        if !any {
+            println!("  （无）");
+        }
+        println!(
+            "额度：每日 {} / 每周 {}，两条之间至少 {} 分钟。",
+            butler.state.policy.market_daily_cap,
+            butler.state.policy.market_weekly_cap,
+            butler.state.policy.market_min_gap_minutes
+        );
     }
     Ok(())
 }

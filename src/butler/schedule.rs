@@ -28,6 +28,13 @@ pub enum WakeSource {
     AgentInitRetry { id: String },
     /// 每日巡检到点。`id` = `review:<日期>`，同一天只叫醒一次。
     DailyReview { id: String },
+    /// 市场事件雷达到点（抓取 + 打分 + 简报）。`id` = `radar:<时刻>`，
+    /// 同一时刻只叫醒一次。
+    ///
+    /// 它与定时巡检是两条独立的节奏：雷达负责「外面发生了什么」，巡检负责
+    /// 「我的账本怎么样」。两者共用同一本 `ledger` 与静音规则，但市场有
+    /// 独立额度（见 [`SpeakPolicy::market_daily_cap`]），不吃纪律提醒的份。
+    MarketRadar { id: String },
 }
 
 /// 唤醒判定结果。不唤醒也要说明原因——否则「今天怎么没动静」无从回答。
@@ -60,6 +67,8 @@ pub struct WakeScheduler {
     pub seen_agent_retries: BTreeSet<String>,
     /// 已消费的每日巡检 id（`review:<日期>`）。
     pub seen_reviews: BTreeSet<String>,
+    /// 已消费的雷达时刻 id（`radar:<时刻>`）。
+    pub seen_market: BTreeSet<String>,
 }
 
 impl Default for WakeScheduler {
@@ -72,6 +81,7 @@ impl Default for WakeScheduler {
             seen_commitments: BTreeSet::new(),
             seen_agent_retries: BTreeSet::new(),
             seen_reviews: BTreeSet::new(),
+            seen_market: BTreeSet::new(),
         }
     }
 }
@@ -135,6 +145,14 @@ impl WakeScheduler {
                 }
                 WakeVerdict::Wake
             }
+            // 雷达按自己的间隔节奏走，不推进 `last_scheduled`：抓到的东西
+            // 不该让「账本巡检」提前或延后。
+            WakeSource::MarketRadar { id } => {
+                if !self.seen_market.insert(id.clone()) {
+                    return WakeVerdict::Duplicate;
+                }
+                WakeVerdict::Wake
+            }
         }
     }
 
@@ -151,6 +169,7 @@ impl WakeScheduler {
         trim_set(&mut self.seen_commitments, keep);
         trim_set(&mut self.seen_agent_retries, keep);
         trim_set(&mut self.seen_reviews, keep);
+        trim_set(&mut self.seen_market, keep);
     }
 }
 
@@ -180,6 +199,13 @@ pub enum SpeakReason {
     PromiseDue,
     /// 每日巡检完成。
     DailyReview,
+    /// 市场事件达到突发阈值（央行决议、CPI、关税、指数异动…）。
+    ///
+    /// 由 `butler::radar` 的确定性打分产生，模型不参与判定；横幅文案也是
+    /// 模板生成，模型只在会话里解释影响面。
+    MarketEvent,
+    /// 外部环境简报（每天 1–2 次，不弹横幅，只进会话/托盘）。
+    MarketBrief,
     /// 没有确定性由头，但 agent 认为此刻有话可说（主动开口）。
     AgentInit,
 }
@@ -192,8 +218,15 @@ impl SpeakReason {
             Self::OffPlanBehavior => "计划外行为",
             Self::PromiseDue => "承诺到期",
             Self::DailyReview => "每日巡检",
+            Self::MarketEvent => "市场事件",
+            Self::MarketBrief => "外部简报",
             Self::AgentInit => "自主开口",
         }
+    }
+
+    /// 市场类由头（独立额度，不吃纪律提醒的份）。
+    pub fn is_market(self) -> bool {
+        matches!(self, Self::MarketEvent | Self::MarketBrief)
     }
 }
 
@@ -230,6 +263,27 @@ pub struct SpeakPolicy {
     pub quiet_end_hour: u32,
     /// 同一 `trigger` 在多少天内不重复开口。
     pub dedupe_days: i64,
+    /// 市场类由头每天最多几次（与纪律提醒分开计）。
+    #[serde(default = "default_market_daily_cap")]
+    pub market_daily_cap: usize,
+    /// 市场类由头每周（滚动 7 天）最多几次。
+    #[serde(default = "default_market_weekly_cap")]
+    pub market_weekly_cap: usize,
+    /// 两条市场提醒之间至少隔多少分钟，防止同一波行情反复弹。
+    #[serde(default = "default_market_gap")]
+    pub market_min_gap_minutes: i64,
+}
+
+fn default_market_daily_cap() -> usize {
+    2
+}
+
+fn default_market_weekly_cap() -> usize {
+    8
+}
+
+fn default_market_gap() -> i64 {
+    30
 }
 
 impl Default for SpeakPolicy {
@@ -241,6 +295,9 @@ impl Default for SpeakPolicy {
             quiet_start_hour: 22,
             quiet_end_hour: 8,
             dedupe_days: 3,
+            market_daily_cap: default_market_daily_cap(),
+            market_weekly_cap: default_market_weekly_cap(),
+            market_min_gap_minutes: default_market_gap(),
         }
     }
 }
@@ -273,14 +330,36 @@ impl SpeakLedger {
         self.records.retain(|record| record.at >= cutoff);
     }
 
-    fn spoken_since(&self, cutoff: DateTime<Local>) -> usize {
+    /// 纪律提醒在 `cutoff` 之后开了几次口（不含市场类：那类有独立额度）。
+    fn discipline_spoken_since(&self, cutoff: DateTime<Local>) -> usize {
         self.records
             .iter()
-            .filter(|record| record.at >= cutoff)
+            .filter(|record| record.at >= cutoff && !record.reason.is_market())
             .count()
     }
 
-    fn spoke_about(&self, trigger: &str, cutoff: DateTime<Local>) -> bool {
+    /// 市场类由头在 `cutoff` 之后开了几次口（独立额度用）。
+    ///
+    /// 只数突发提醒：外部简报是每天固定时刻的摘要，按「每天每时段一次」
+    /// 去重，不占这份额度——否则 08:10 与 20:40 两封简报正好把 2 次/天
+    /// 用光，真出突发时反而没资格说话。
+    fn market_spoken_since(&self, cutoff: DateTime<Local>) -> usize {
+        self.records
+            .iter()
+            .filter(|record| record.reason == SpeakReason::MarketEvent && record.at >= cutoff)
+            .count()
+    }
+
+    /// 最近一次因某个由头开口的时刻。
+    pub fn last_reason_at(&self, reason: SpeakReason) -> Option<DateTime<Local>> {
+        self.records
+            .iter()
+            .filter(|record| record.reason == reason)
+            .map(|record| record.at)
+            .max()
+    }
+
+    pub fn spoke_about(&self, trigger: &str, cutoff: DateTime<Local>) -> bool {
         self.records
             .iter()
             .any(|record| record.trigger == trigger && record.at >= cutoff)
@@ -344,12 +423,55 @@ pub fn gate(
         .from_local_datetime(&start_of_day)
         .single()
         .unwrap_or(now);
-    if ledger.spoken_since(today_cutoff) >= policy.daily_cap {
+    if ledger.discipline_spoken_since(today_cutoff) >= policy.daily_cap {
         return Err(SilentBecause::DailyCap);
     }
     let week_cutoff = now - chrono::Duration::days(7);
-    if ledger.spoken_since(week_cutoff) >= policy.weekly_cap {
+    if ledger.discipline_spoken_since(week_cutoff) >= policy.weekly_cap {
         return Err(SilentBecause::WeeklyCap);
+    }
+    Ok(())
+}
+
+/// 市场类由头的闸门：开关与静音时段照旧，额度单独算。
+///
+/// 为什么要分账：新闻是连续不断的，若与「纪律提醒」共用 3 次/天的额度，
+/// 一次行情就能把「该补仓了」挤掉；反过来，纪律提醒也不该因为新闻已经
+/// 说了几句话就被静音。
+///
+/// 这里的额度只约束突发提醒。外部简报由 [`market_window`] 单独放行。
+pub fn market_gate(
+    policy: &SpeakPolicy,
+    ledger: &SpeakLedger,
+    now: DateTime<Local>,
+) -> Result<(), SilentBecause> {
+    market_window(policy, now)?;
+
+    let start_of_day = now.date_naive().and_hms_opt(0, 0, 0).unwrap();
+    let today_cutoff = Local
+        .from_local_datetime(&start_of_day)
+        .single()
+        .unwrap_or(now);
+    if ledger.market_spoken_since(today_cutoff) >= policy.market_daily_cap.max(1) {
+        return Err(SilentBecause::DailyCap);
+    }
+    let week_cutoff = now - chrono::Duration::days(7);
+    if ledger.market_spoken_since(week_cutoff) >= policy.market_weekly_cap.max(1) {
+        return Err(SilentBecause::WeeklyCap);
+    }
+    Ok(())
+}
+
+/// 市场类窗口：只查总开关与静音时段，不查额度。
+///
+/// 外部简报用它——它已经被「每天每个时段一次」去重，再叠一层每日额度
+/// 只会让它和突发提醒互相挤占。
+pub fn market_window(policy: &SpeakPolicy, now: DateTime<Local>) -> Result<(), SilentBecause> {
+    if !policy.enabled {
+        return Err(SilentBecause::Paused);
+    }
+    if in_quiet_hours(now, policy) {
+        return Err(SilentBecause::QuietHours);
     }
     Ok(())
 }
@@ -390,13 +512,21 @@ pub fn decide(
         return SpeakDecision::Speak(chosen);
     }
 
-    if let Err(reason) = gate(policy, ledger, now) {
+    // 市场类走独立额度：新闻再多也不挤占纪律提醒的份。外部简报不占额度，
+    // 只看总开关与静音时段。
+    let verdict = if chosen.reason == SpeakReason::MarketBrief {
+        market_window(policy, now)
+    } else if chosen.reason.is_market() {
+        market_gate(policy, ledger, now)
+    } else {
+        gate(policy, ledger, now)
+    };
+    if let Err(reason) = verdict {
         return SpeakDecision::Silent(reason);
     }
 
     SpeakDecision::Speak(chosen)
 }
-
 /// 静音时段是否覆盖 `now`。默认 22:00–08:00，跨零点。
 pub fn in_quiet_hours(now: DateTime<Local>, policy: &SpeakPolicy) -> bool {
     let hour = now.hour();
@@ -857,5 +987,65 @@ mod tests {
         assert!(is_decision_day(at(20, 10), 5));
         assert!(!is_decision_day(at(20, 10), 3));
         assert!(is_decision_day(at(19, 10), 0));
+    }
+
+    #[test]
+    fn 市场额度与纪律提醒分账() {
+        let now = at(20, 10);
+        let mut policy = SpeakPolicy::default();
+        policy.daily_cap = 1;
+        policy.market_daily_cap = 1;
+
+        // 只有市场提醒时，纪律额度不该被占用。
+        let mut ledger = SpeakLedger::default();
+        ledger.record(now, &candidate(SpeakReason::MarketEvent, "event:rate:降息"));
+        assert!(gate(&policy, &ledger, now).is_ok());
+        assert_eq!(
+            market_gate(&policy, &ledger, now),
+            Err(SilentBecause::DailyCap)
+        );
+
+        // 只有纪律提醒时，市场额度也不该被占用。
+        let mut ledger = SpeakLedger::default();
+        ledger.record(now, &candidate(SpeakReason::ActionableStep, "drift:美股"));
+        assert_eq!(gate(&policy, &ledger, now), Err(SilentBecause::DailyCap));
+        assert!(market_gate(&policy, &ledger, now).is_ok());
+    }
+
+    #[test]
+    fn 两条市场提醒之间要有间隔() {
+        let now = at(20, 10);
+        let mut ledger = SpeakLedger::default();
+        assert!(ledger.last_reason_at(SpeakReason::MarketEvent).is_none());
+        ledger.record(now, &candidate(SpeakReason::MarketEvent, "event:a"));
+        assert_eq!(
+            ledger.last_reason_at(SpeakReason::MarketEvent),
+            Some(now),
+            "radar 用这个时刻判断两条提醒的最小间隔"
+        );
+        // 纪律提醒不参与市场间隔。
+        assert!(ledger.last_reason_at(SpeakReason::ActionableStep).is_none());
+    }
+
+    #[test]
+    fn 外部简报不占突发提醒的额度() {
+        let now = at(20, 10);
+        let mut policy = SpeakPolicy::default();
+        policy.market_daily_cap = 1;
+        let mut ledger = SpeakLedger::default();
+        // 08:10 与 20:40 两封简报都用掉一次「市场开口」，但额度只数突发。
+        ledger.record(
+            at(20, 8) + chrono::Duration::minutes(10),
+            &candidate(SpeakReason::MarketBrief, "brief:2026-11-20:0490"),
+        );
+        ledger.record(
+            now - chrono::Duration::minutes(30),
+            &candidate(SpeakReason::MarketBrief, "brief:2026-11-20:1240"),
+        );
+        assert!(
+            market_gate(&policy, &ledger, now).is_ok(),
+            "简报不该把突发额度用光"
+        );
+        assert!(market_window(&policy, now).is_ok());
     }
 }

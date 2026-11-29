@@ -39,6 +39,19 @@ pub struct Agenda {
 /// `None` 只在「连定时巡检都算不出来」时出现——实际上不会发生，保留是为了
 /// 让调用方不必假装时间一定存在。
 pub fn next(now: DateTime<Local>, butler: &Butler, review: Option<&DailyReview>) -> Option<Agenda> {
+    next_with_radar(now, butler, review, None)
+}
+
+/// 带上市场雷达的下一次抓取时刻。
+///
+/// 雷达有自己的间隔与活跃时段（`butler::radar::next_fetch`），与巡检、
+/// 任务、承诺并列参与「最早醒来的那一刻」。
+pub fn next_with_radar(
+    now: DateTime<Local>,
+    butler: &Butler,
+    review: Option<&DailyReview>,
+    radar: Option<DateTime<Local>>,
+) -> Option<Agenda> {
     let scheduler = &butler.state.scheduler;
     let mut rows: Vec<Agenda> = Vec::new();
 
@@ -46,6 +59,16 @@ pub fn next(now: DateTime<Local>, butler: &Butler, review: Option<&DailyReview>)
         at: scheduler.next_scheduled().unwrap_or(now),
         source: WakeSource::Scheduled,
     });
+
+    if let Some(at) = radar {
+        rows.push(Agenda {
+            // id 按分钟取整：同一分钟内反复重算不会产生「新」的到点。
+            at,
+            source: WakeSource::MarketRadar {
+                id: format!("radar:{}", at.format("%Y-%m-%dT%H:%M")),
+            },
+        });
+    }
 
     // 每日巡检有自己的固定时刻，不折算进 4 小时的定时巡检节奏。
     if let Some(review) = review {
@@ -355,5 +378,20 @@ mod tests {
         let agenda = next(at(7, 30), &case, Some(&review)).unwrap();
         assert!(matches!(agenda.source, WakeSource::DailyReview { .. }));
         assert_eq!(agenda.at, at(8, 30));
+    }
+
+    #[test]
+    fn 雷达按自己的时刻参与下一次唤醒() {
+        let mut case = butler();
+        case.state.scheduler.last_scheduled = Some(date_at(17, 8, 0));
+        let radar_at = date_at(17, 9, 30);
+        let agenda = next_with_radar(at(9, 0), &case, None, Some(radar_at)).unwrap();
+        assert_eq!(
+            agenda.source,
+            WakeSource::MarketRadar {
+                id: "radar:2026-11-17T09:30".to_owned()
+            }
+        );
+        assert_eq!(agenda.at, radar_at);
     }
 }

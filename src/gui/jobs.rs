@@ -29,6 +29,9 @@ pub enum Request {
         quiet_start_hour: u32,
         quiet_end_hour: u32,
     },
+    /// 市场雷达参数（设置页，整份提交）。装箱与 `SaveReview` 同理：
+    /// 八个字段的载荷会把整个 `Request` 撑大，队列里每条都跟着变胖。
+    SetButlerMarket(Box<app::MarketPolicy>),
     Deposit {
         amount: f64,
         note: Option<String>,
@@ -201,6 +204,11 @@ impl Jobs {
                                 quiet_end_hour,
                             )
                             .map(|()| "管家频控已保存".to_owned()),
+                        ),
+                        Request::SetButlerMarket(policy) => finish(
+                            &event_tx,
+                            app::set_butler_market(policy.as_ref())
+                                .map(|()| "市场雷达设置已保存".to_owned()),
                         ),
                         Request::Deposit { amount, note } => {
                             let result = app::deposit(amount, note.as_deref());

@@ -46,8 +46,19 @@ pub async fn fetch_market_indices() -> Result<Vec<MarketQuote>> {
     let mut quotes = Vec::new();
     let mut errors: Vec<(&str, String)> = Vec::new();
 
-    for (symbol, default_name) in MARKET_INDICES {
-        match quote::fetch_full_quote(symbol).await {
+    for (index, (symbol, default_name)) in MARKET_INDICES.iter().enumerate() {
+        // Yahoo 在连续请求后会短暂返回 403（实测连续 9 次必挂）。串行之间
+        // 留一点间隔，失败再退避一次——`mns market` 是用户当场运行的命令，
+        // 报一串 403 比多等两秒更糟。
+        if index > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        let mut attempt = quote::fetch_full_quote(symbol).await;
+        if attempt.is_err() {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            attempt = quote::fetch_full_quote(symbol).await;
+        }
+        match attempt {
             Ok(q) => {
                 let mut quote: MarketQuote = q.into();
                 quote.name = default_name.to_string();

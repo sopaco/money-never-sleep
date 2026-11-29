@@ -85,12 +85,13 @@ fn bootstrap_under(
             .map_err(|error| format!("无法写入 {}：{error}", path.display()))?;
     }
 
-    // Both profiles get the same two skills. The butler is no longer a
+    // Both profiles get the same three skills. The butler is no longer a
     // facts-only chatbot: it can query the account and turn a reminder into a
     // real `mns-butler task add`. A stale read-only copy from an older build
     // would contradict that, so it is overwritten by `install_skill`.
     install_skill(cwd, "mns-account", &account_skill(bins.mns))?;
     install_skill(cwd, "mns-butler", &butler_skill(bins.butler))?;
+    install_skill(cwd, "mns-radar", &radar_skill(bins.butler))?;
 
     Ok(true)
 }
@@ -215,6 +216,7 @@ fn task_block(bins: Binaries<'_>) -> String {
          ## 技能（相关时再加载）\n\
          - mns-account（账户与持仓）：`.agents/skills/mns-account/SKILL.md`\n\
          - mns-butler（管家状态与到点任务）：`.agents/skills/mns-butler/SKILL.md`\n\
+         - mns-radar（外部环境事实）：`.agents/skills/mns-radar/SKILL.md`\n\
          - 数字一律照抄命令输出，不要心算、四舍五入或凭记忆补。\n\n\
          ## 收尾\n\
          - 工作目录可写；但不要把结论另存成记录文件，最终结论按 prompt 的要求回传。\n\
@@ -241,7 +243,8 @@ fn butler_block(bins: Binaries<'_>) -> String {
          - 不要用 sqlite3 打开 `~/.mns/mns.db`，也不要解析 `~/.mns/config.toml` 的内部结构。\n\n\
          ## 技能（相关时再加载）\n\
          - mns-account（账户与持仓）：`.agents/skills/mns-account/SKILL.md`\n\
-         - mns-butler（管家状态与到点任务）：`.agents/skills/mns-butler/SKILL.md`\n\n\
+         - mns-butler（管家状态与到点任务）：`.agents/skills/mns-butler/SKILL.md`\n\
+         - mns-radar（外部环境事实）：`.agents/skills/mns-radar/SKILL.md`\n\n\
          ## 说话与边界\n\
          - 不要输出 mns-decision、action、effective、monthly_amount 之类的机器字段。\n\
          - 不要谎称已下单、已记账或已设置提醒；提醒必须真的用 `mns-butler task add` 建了任务，\
@@ -249,6 +252,8 @@ fn butler_block(bins: Binaries<'_>) -> String {
          - 到点任务只会送达一句话；`--talk` 也只一句问候。不要承诺「到点陪你聊两句」。\n\
          - 不要用 sleep / osascript / display notification 假装提醒。\n\
          - 「记住 / 忘掉」由管家界面解析并落盘，不要调用 remember / forget，也不要重复写入。\n\
+         - 外部环境（行情、政策、新闻）只当背景：引用必须带来源与日期，不得据此判断涨跌、\
+         不得给买卖点、不得改写目标仓位；没取到就说没取到。\n\
          {END}",
         mns_line = mns_line(bins.mns),
         butler_line = butler_line(bins.butler),
@@ -316,6 +321,53 @@ fn account_skill(mns: Option<&Path>) -> String {
          - 不要解析 `~/.mns/config.toml` 的内部结构。\n\
          - 不要阅读 mns 源码，也不要用 find / mdfind / ls 搜索 mns。\n\
          - CLI 没有提供的数据，说明它不该由你获取。\n"
+    )
+}
+
+/// 外部环境技能的正文。
+///
+/// 它只教「怎么取、怎么标、什么时候闭嘴」，不教「怎么判断涨跌」——那条
+/// 边界写在 `evidence-boundary.md`，这里再钉一遍，因为模型最容易在这一步
+/// 越界。
+fn radar_skill(butler: Option<&Path>) -> String {
+    let commands = match butler {
+        Some(path) => {
+            let butler = quoted(path);
+            format!(
+                "- `{butler} news` 事件库最近条目（按分数倒序）\n\
+                 - `{butler} news --why` 这一轮的打分与「说了/没说」的原因\n\
+                 - `{butler} news --fetch` 立刻抓一次（需要联网）"
+            )
+        }
+        None => "当前未检测到 mns-butler，本技能不可用。需要外部环境时如实告知用户，不要猜测数字。"
+            .to_owned(),
+    };
+    format!(
+        "---\n\
+         name: mns-radar\n\
+         description: 查询与登记外部市场环境事实（央行决议、CPI/非农、关税与制裁、QDII 限购、主要指数异动）。用户问「外面怎么了」「国际上发生了什么」「有没有影响我的持仓」时使用。只做背景，不给买卖点。\n\
+         ---\n\n\
+         # mns-radar\n\n\
+         只登记事实，不预测、不给买卖点、不改目标仓位。\n\n\
+         ## 命令（绝对路径）\n\
+         {commands}\n\n\
+         ## 固定的源\n\
+         - 行情：Yahoo Finance chart（标普/纳指/道指/VIX/日经/DAX）与东方财富（上证/深证/创业板/恒生）。\n\
+         - 事件：Google News RSS 按主题检索（利率决议、通胀与就业、中国政策、关税与地缘、QDII 限购、指数异动）。\n\
+         抓不到就写「今日未取到」，不要用记忆里的指数或旧闻充数。\n\n\
+         ## 每条事实必须带\n\
+         - `title`：发生了什么（一句话，含数字，如「美联储宣布降息 25bp」）。\n\
+         - `source`：媒体或机构名。\n\
+         - `published_at`：发布时间（不是抓取时间）。\n\
+         - `url`：可点开的原文链接。\n\
+         缺任意一项就不要写进结论。观点、展望、预测、目标价、胜率一律不要。\n\n\
+         ## 唯一允许的用途\n\
+         - 解释这条事件可能影响哪条腿（美股 / A股 / 逆周期），以及执行条件是否变化（限购、休市、费率）。\n\
+         - 写进巡检正文与 `risks`。\n\n\
+         ## 禁止\n\
+         - 不得据此判断涨跌、给出买卖点、改写目标仓位或产生 `actions`。\n\
+         - 不得把旧闻当新闻：`published_at` 超过 48 小时的不说。\n\
+         - 不得编造来源、链接或日期；不确定就沉默。\n"
     )
 }
 
@@ -523,6 +575,14 @@ mod tests {
         assert_eq!(
             butler, claude_butler,
             "frontmatter and body must stay byte-identical across both paths"
+        );
+
+        let radar = std::fs::read_to_string(cwd.join(".agents/skills/mns-radar/SKILL.md")).unwrap();
+        assert!(radar.contains("name: mns-radar"));
+        assert!(radar.contains("/bundle/mns-butler"));
+        assert!(
+            radar.contains("不得据此判断涨跌"),
+            "the evidence boundary must be in the skill itself"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

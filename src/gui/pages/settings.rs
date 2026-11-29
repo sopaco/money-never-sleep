@@ -374,6 +374,7 @@ pub fn render(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElement {
                     .gap(px(12.))
                     .child(number_field("静音从", &shell.butler_quiet_start, "点"))
                     .child(number_field("到", &shell.butler_quiet_end, "点"))
+                    .child(div().flex_1())
                     .child(
                         Button::new("save-butler-policy")
                             .primary()
@@ -401,6 +402,138 @@ pub fn render(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElement {
                 ),
             ),
     );
+
+    // ── 市场雷达 ───────────────────────────────────────────────
+    //
+    // 外部环境的唯一入口。这里改的是「抓不抓、多久抓、什么时候说」，
+    // 不是「买什么」——雷达的结论永远只当背景，目标仓位由策略曲线定。
+    let radar = &data.radar;
+    let market_on = shell.butler_market_enabled;
+    let mut market_toggle = Button::new("butler-market").compact().label(if market_on {
+        "已开启"
+    } else {
+        "已关闭"
+    });
+    if market_on {
+        market_toggle = market_toggle.primary();
+    }
+
+    let mut radar_card = card_pad()
+        .gap(px(8.))
+        .child(card_header("市场雷达", "公开源 · 只做背景"))
+        .child(
+            div()
+                .h_flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .gap(px(9.))
+                        .child(dot(if market_on { SUCCESS } else { TEXT_TERTIARY }))
+                        .child(
+                            div()
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child("外部事件播报"),
+                        ),
+                )
+                .child(market_toggle.on_click(cx.listener(|shell, _, _, cx| {
+                    shell.toggle_butler_market(cx);
+                }))),
+        )
+        .child(caption(
+            "抓公开新闻与指数，够格的事件才开口。简报只进会话与托盘、不弹通知；任何一条都不构成买卖建议，也不改目标仓位。",
+        ));
+
+    // 状态：只读守护进程落盘的文件，打开设置页不会发请求。
+    // 一行一件事，不靠 `\n` 排版——纯文本节点里的换行不保证被渲染成换行。
+    let mut status_lines: Vec<String> = Vec::new();
+    match &radar.last_attempt {
+        Some(attempt) => status_lines.push(format!(
+            "上次抓取 {attempt} · 48 小时内 {} 条达到简报门槛",
+            radar.recent_events
+        )),
+        None => status_lines
+            .push("还没抓过：守护进程下一次到点后开始（可在托盘菜单启动管家）".to_owned()),
+    }
+    match (&radar.next_fetch, radar.enabled) {
+        (Some(at), _) => status_lines.push(format!("下次抓取 {at}")),
+        (None, false) => status_lines.push("已关闭：不再抓取，已有缓存保留".to_owned()),
+        (None, true) => status_lines.push("下次抓取：等守护进程排期".to_owned()),
+    }
+    match &radar.market_line {
+        Some(line) => status_lines.push(line.clone()),
+        None if radar.last_attempt.is_some() => {
+            status_lines.push("没有行情缓存：指数抓取可能失败，见 `mns-butler news`".to_owned());
+        }
+        None => {}
+    }
+
+    radar_card = radar_card
+        .child(divider())
+        .child(div().v_flex().gap(px(3.)).children(
+            status_lines
+                .into_iter()
+                .map(|line| {
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(TEXT_SECONDARY))
+                        .child(line)
+                })
+                .collect::<Vec<_>>(),
+        ))
+        .child(divider())
+        .child(caption("抓取与开口"))
+        .child(
+            div()
+                .h_flex()
+                .items_end()
+                .gap(px(12.))
+                .child(number_field("抓取间隔", &shell.butler_market_interval, "分钟"))
+                .child(number_field("突发阈值", &shell.butler_market_alert, "分"))
+                .child(number_field("简报阈值", &shell.butler_market_brief, "分")),
+        )
+        .child(
+            div()
+                .h_flex()
+                .items_end()
+                .gap(px(12.))
+                .child(number_field("市场类每天", &shell.butler_market_daily, "次"))
+                .child(number_field("每周", &shell.butler_market_weekly, "次"))
+                .child(number_field("两条间隔", &shell.butler_market_gap, "分钟")),
+        )
+        .child(
+            div()
+                .h_flex()
+                .items_end()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .v_flex()
+                        .gap(px(4.))
+                        .child(caption("简报时刻（逗号分隔）"))
+                        .child(div().w(px(190.)).child(Input::new(&shell.butler_market_times))),
+                )
+                .child(div().flex_1())
+                .child(
+                    Button::new("save-butler-market")
+                        .primary()
+                        .compact()
+                        .label("保存雷达设置")
+                        .on_click(cx.listener(|shell, _, _, cx| {
+                            shell.save_butler_market(cx);
+                        })),
+                ),
+        )
+        .child(caption(format!(
+            "阈值 0–1.5：达到突发阈值才弹通知，达到简报阈值才进简报；简报时段当前 {}。市场类额度与上面的纪律提醒分开计。抓取由管家守护进程执行，它没在跑时上面排的时间不会真的发生。",
+            radar.brief_times
+        )));
+
+    root = root.child(radar_card);
 
     // ── 数据与文件 ─────────────────────────────────────────────
     root = root.child(

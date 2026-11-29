@@ -1,6 +1,6 @@
 [package]
 name = "money-never-sleep"
-version = "0.9.1"
+version = "1.0.2"
 edition = "2024"
 description = "AI-Powered Contrarian Investment Decision Assistant"
 license = "MIT"
@@ -121,6 +121,9 @@ comfy-table = "7"
 dirs = "6"
 anyhow = "1"
 unicode-width = "0.2"
+# RSS 解析（市场事件雷达）。0.41 已在依赖树里（wayland-scanner 传递依赖），
+# 提为直接依赖不引入新的下载与编译单元。
+quick-xml = "0.41"
 
 # --- P0: external ACP agent -------------------------------------------------
 # `process` is required for AcpAgent (spawns the external CLI over stdio).

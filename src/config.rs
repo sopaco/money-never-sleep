@@ -96,6 +96,62 @@ pub struct ButlerConfig {
     pub quiet_start_hour: u32,
     /// 静音时段终点（不含），24 小时制；可写 24 表示到午夜
     pub quiet_end_hour: u32,
+    /// 市场事件雷达开关（抓取外部新闻与指数，生成主动提醒）。
+    #[serde(default = "default_market_enabled")]
+    pub market_enabled: bool,
+    /// 雷达抓取间隔（分钟）。夹到 30–720。
+    #[serde(default = "default_market_interval")]
+    pub market_interval_minutes: i64,
+    /// 外部简报时刻，逗号分隔的 `HH:MM`。
+    #[serde(default = "default_market_brief_times")]
+    pub market_brief_times: String,
+    /// 突发提醒阈值（0.3–1.5）。
+    #[serde(default = "default_market_alert")]
+    pub market_alert_threshold: f64,
+    /// 进入简报的最低分（0.2–1.5）。
+    #[serde(default = "default_market_brief")]
+    pub market_brief_threshold: f64,
+    /// 市场类提醒每天最多几次（与纪律提醒分开计）。
+    #[serde(default = "default_market_daily")]
+    pub market_daily_cap: usize,
+    /// 市场类提醒每周（滚动 7 天）最多几次。
+    #[serde(default = "default_market_weekly")]
+    pub market_weekly_cap: usize,
+    /// 两条市场提醒之间的最小间隔（分钟）。
+    #[serde(default = "default_market_gap")]
+    pub market_min_gap_minutes: i64,
+}
+
+fn default_market_enabled() -> bool {
+    true
+}
+
+fn default_market_interval() -> i64 {
+    120
+}
+
+fn default_market_brief_times() -> String {
+    "08:10,20:40".to_owned()
+}
+
+fn default_market_alert() -> f64 {
+    0.85
+}
+
+fn default_market_brief() -> f64 {
+    0.60
+}
+
+fn default_market_daily() -> usize {
+    2
+}
+
+fn default_market_weekly() -> usize {
+    8
+}
+
+fn default_market_gap() -> i64 {
+    30
 }
 
 impl Default for ButlerConfig {
@@ -106,6 +162,14 @@ impl Default for ButlerConfig {
             dedupe_days: 3,
             quiet_start_hour: 22,
             quiet_end_hour: 8,
+            market_enabled: default_market_enabled(),
+            market_interval_minutes: default_market_interval(),
+            market_brief_times: default_market_brief_times(),
+            market_alert_threshold: default_market_alert(),
+            market_brief_threshold: default_market_brief(),
+            market_daily_cap: default_market_daily(),
+            market_weekly_cap: default_market_weekly(),
+            market_min_gap_minutes: default_market_gap(),
         }
     }
 }
@@ -853,6 +917,53 @@ impl AppConfig {
         if k.quiet_end_hour > 24 {
             anyhow::bail!("butler.quiet_end_hour 应在 0-24 之间: {}", k.quiet_end_hour);
         }
+        if !(30..=720).contains(&k.market_interval_minutes) {
+            anyhow::bail!(
+                "butler.market_interval_minutes 应在 30-720 之间: {}",
+                k.market_interval_minutes
+            );
+        }
+        if k.market_daily_cap == 0 {
+            anyhow::bail!("butler.market_daily_cap 至少为 1");
+        }
+        if k.market_weekly_cap < k.market_daily_cap {
+            anyhow::bail!(
+                "butler.market_weekly_cap({}) 不能小于 market_daily_cap({})",
+                k.market_weekly_cap,
+                k.market_daily_cap
+            );
+        }
+        if k.market_min_gap_minutes < 5 {
+            anyhow::bail!(
+                "butler.market_min_gap_minutes 至少为 5: {}",
+                k.market_min_gap_minutes
+            );
+        }
+        if !(0.3..=1.5).contains(&k.market_alert_threshold) {
+            anyhow::bail!(
+                "butler.market_alert_threshold 应在 0.3-1.5 之间: {}",
+                k.market_alert_threshold
+            );
+        }
+        if !(0.2..=1.5).contains(&k.market_brief_threshold) {
+            anyhow::bail!(
+                "butler.market_brief_threshold 应在 0.2-1.5 之间: {}",
+                k.market_brief_threshold
+            );
+        }
+        if k.market_brief_threshold > k.market_alert_threshold {
+            anyhow::bail!(
+                "butler.market_brief_threshold({}) 不能高于 market_alert_threshold({})",
+                k.market_brief_threshold,
+                k.market_alert_threshold
+            );
+        }
+        if crate::butler::radar::parse_brief_times(&k.market_brief_times).is_none() {
+            anyhow::bail!(
+                "butler.market_brief_times 必须是非空的 HH:MM 列表: {}",
+                k.market_brief_times
+            );
+        }
         Ok(())
     }
 
@@ -1035,6 +1146,16 @@ impl AppConfig {
             "butler.dedupe_days" => Some(self.butler.dedupe_days.to_string()),
             "butler.quiet_start_hour" => Some(self.butler.quiet_start_hour.to_string()),
             "butler.quiet_end_hour" => Some(self.butler.quiet_end_hour.to_string()),
+            "butler.market_enabled" => Some(self.butler.market_enabled.to_string()),
+            "butler.market_interval_minutes" => {
+                Some(self.butler.market_interval_minutes.to_string())
+            }
+            "butler.market_brief_times" => Some(self.butler.market_brief_times.clone()),
+            "butler.market_alert_threshold" => Some(self.butler.market_alert_threshold.to_string()),
+            "butler.market_brief_threshold" => Some(self.butler.market_brief_threshold.to_string()),
+            "butler.market_daily_cap" => Some(self.butler.market_daily_cap.to_string()),
+            "butler.market_weekly_cap" => Some(self.butler.market_weekly_cap.to_string()),
+            "butler.market_min_gap_minutes" => Some(self.butler.market_min_gap_minutes.to_string()),
             "profile" => Some(self.profile_label().to_string()),
             "profile.core_blend" => Some(self.profile.core_blend.to_string()),
             "backtest.data_path" => Some(self.backtest.data_path.clone()),
@@ -1107,6 +1228,22 @@ impl AppConfig {
             "butler.dedupe_days" => self.butler.dedupe_days = value.parse()?,
             "butler.quiet_start_hour" => self.butler.quiet_start_hour = value.parse()?,
             "butler.quiet_end_hour" => self.butler.quiet_end_hour = value.parse()?,
+            "butler.market_enabled" => self.butler.market_enabled = value.parse()?,
+            "butler.market_interval_minutes" => {
+                self.butler.market_interval_minutes = value.parse()?
+            }
+            "butler.market_brief_times" => self.butler.market_brief_times = value.trim().to_owned(),
+            "butler.market_alert_threshold" => {
+                self.butler.market_alert_threshold = value.parse()?
+            }
+            "butler.market_brief_threshold" => {
+                self.butler.market_brief_threshold = value.parse()?
+            }
+            "butler.market_daily_cap" => self.butler.market_daily_cap = value.parse()?,
+            "butler.market_weekly_cap" => self.butler.market_weekly_cap = value.parse()?,
+            "butler.market_min_gap_minutes" => {
+                self.butler.market_min_gap_minutes = value.parse()?
+            }
             "target_weight.mode" => {
                 self.target_weight.mode = match value.trim().to_ascii_lowercase().as_str() {
                     "step" | "阶梯" => WeightMode::Step,
@@ -1247,6 +1384,11 @@ mod tests {
         assert_eq!(c.butler.daily_cap, 3);
         assert_eq!(c.butler.weekly_cap, 10);
         assert_eq!(c.butler.dedupe_days, 3);
+        assert!(c.butler.market_enabled);
+        assert_eq!(c.butler.market_interval_minutes, 120);
+        assert_eq!(c.butler.market_daily_cap, 2);
+        assert_eq!(c.butler.market_weekly_cap, 8);
+        assert_eq!(c.butler.market_brief_times, "08:10,20:40");
 
         let mut bad = cfg();
         bad.butler.daily_cap = 0;
@@ -1267,6 +1409,19 @@ mod tests {
         let mut bad = cfg();
         bad.butler.quiet_end_hour = 25;
         assert!(bad.validate().is_err());
+
+        let mut bad = cfg();
+        bad.butler.market_interval_minutes = 5;
+        assert!(bad.validate().is_err(), "抓取间隔不能低于 30 分钟");
+
+        let mut bad = cfg();
+        bad.butler.market_brief_times = "8点10分".to_owned();
+        assert!(bad.validate().is_err(), "简报时刻必须是 HH:MM");
+
+        let mut bad = cfg();
+        bad.butler.market_brief_threshold = 0.9;
+        bad.butler.market_alert_threshold = 0.85;
+        assert!(bad.validate().is_err(), "简报阈值不能高于突发阈值");
     }
 
     #[test]

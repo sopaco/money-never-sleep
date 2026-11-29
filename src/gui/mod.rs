@@ -28,7 +28,9 @@ use crate::agent::{
     save_settings, start_runtime,
 };
 use crate::app::{BuyGuardrail, Snapshot};
+use crate::butler::radar;
 use crate::butler::review::{self, ReviewReport, ReviewSummary};
+use crate::butler::schedule::SpeakReason;
 use crate::notify;
 use crate::quote::FundCandidate;
 
@@ -538,6 +540,17 @@ pub(crate) struct AppShell {
     pub(crate) butler_dedupe: Entity<InputState>,
     pub(crate) butler_quiet_start: Entity<InputState>,
     pub(crate) butler_quiet_end: Entity<InputState>,
+    /// 市场雷达是否开启。开关落在 `config.toml` 的 `butler.market_enabled`，
+    /// 与频控同一份配置，守护进程下一次判定自己重新读。
+    pub(crate) butler_market_enabled: bool,
+    /// 市场雷达的编辑框（间隔、阈值、额度、简报时刻）。
+    pub(crate) butler_market_interval: Entity<InputState>,
+    pub(crate) butler_market_alert: Entity<InputState>,
+    pub(crate) butler_market_brief: Entity<InputState>,
+    pub(crate) butler_market_daily: Entity<InputState>,
+    pub(crate) butler_market_weekly: Entity<InputState>,
+    pub(crate) butler_market_gap: Entity<InputState>,
+    pub(crate) butler_market_times: Entity<InputState>,
     /// 记账成功后等新快照到达再唤醒管家；记的是那条行为日志的毫秒时间戳。
     pending_ledger_wake: Option<String>,
     /// The one open secondary surface (execution trace or advanced setup).
@@ -640,6 +653,34 @@ impl AppShell {
             InputState::new(window, cx).default_value(butler_policy.quiet_end_hour.to_string())
         });
 
+        // 市场雷达：与频控同一份配置，启动时读一次。阈值保留两位小数，
+        // 0.85 与「0.9」在输入框里必须能原样往返，不能被格式化吃掉精度。
+        let butler_market_interval = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(butler_policy.market_interval_minutes.to_string())
+        });
+        let butler_market_alert = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(format!("{:.2}", butler_policy.market_alert_threshold))
+        });
+        let butler_market_brief = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(format!("{:.2}", butler_policy.market_brief_threshold))
+        });
+        let butler_market_daily = cx.new(|cx| {
+            InputState::new(window, cx).default_value(butler_policy.market_daily_cap.to_string())
+        });
+        let butler_market_weekly = cx.new(|cx| {
+            InputState::new(window, cx).default_value(butler_policy.market_weekly_cap.to_string())
+        });
+        let butler_market_gap = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(butler_policy.market_min_gap_minutes.to_string())
+        });
+        let butler_market_times = cx.new(|cx| {
+            InputState::new(window, cx).default_value(butler_policy.market_brief_times.clone())
+        });
+
         let shell = Self {
             page: page
                 .or_else(|| {
@@ -668,6 +709,14 @@ impl AppShell {
             butler_dedupe,
             butler_quiet_start,
             butler_quiet_end,
+            butler_market_enabled: butler_policy.market_enabled,
+            butler_market_interval,
+            butler_market_alert,
+            butler_market_brief,
+            butler_market_daily,
+            butler_market_weekly,
+            butler_market_gap,
+            butler_market_times,
             behavior_enabled: crate::butler::events::BehaviorSettings::load().enabled,
             butler_proactive: crate::butler::Butler::load()
                 .map(|butler| butler.state.policy.enabled)
@@ -1050,6 +1099,88 @@ impl AppShell {
         cx.notify();
     }
 
+    /// 保存市场雷达参数。校验口径与 CLI 一致（`app::set_butler_market`），
+    /// 这里先把数字解析掉，好让「填了字母」这类错误当场变成 toast。
+    pub(crate) fn save_butler_market(&mut self, cx: &mut Context<Self>) {
+        let value = |input: &Entity<InputState>| input.read(cx).value().trim().to_owned();
+        let interval = value(&self.butler_market_interval).parse::<i64>();
+        let alert = value(&self.butler_market_alert).parse::<f64>();
+        let brief = value(&self.butler_market_brief).parse::<f64>();
+        let daily = value(&self.butler_market_daily).parse::<usize>();
+        let weekly = value(&self.butler_market_weekly).parse::<usize>();
+        let gap = value(&self.butler_market_gap).parse::<i64>();
+        let (Ok(interval), Ok(alert), Ok(brief), Ok(daily), Ok(weekly), Ok(gap)) =
+            (interval, alert, brief, daily, weekly, gap)
+        else {
+            self.show_toast(
+                "抓取间隔、阈值与额度都要填数字".to_owned(),
+                ToastTone::Error,
+                cx,
+            );
+            cx.notify();
+            return;
+        };
+        let times = value(&self.butler_market_times);
+        if crate::butler::radar::parse_brief_times(&times).is_none() {
+            self.show_toast(
+                "简报时刻要写成 08:10,20:40 这样的 HH:MM 列表".to_owned(),
+                ToastTone::Error,
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+        let policy = crate::app::MarketPolicy {
+            enabled: self.butler_market_enabled,
+            interval_minutes: interval,
+            brief_times: times,
+            alert_threshold: alert,
+            brief_threshold: brief,
+            daily_cap: daily,
+            weekly_cap: weekly,
+            min_gap_minutes: gap,
+        };
+        if let Err(error) = self.jobs.send(Request::SetButlerMarket(Box::new(policy))) {
+            self.show_toast(error, ToastTone::Error, cx);
+        }
+        cx.notify();
+    }
+
+    /// 市场雷达总开关。与「主动开口」一样同步落盘、成功才翻状态：
+    /// `config.toml` 是一份小文件，写失败时界面不该显示一个没生效的状态。
+    ///
+    /// 关掉时守护进程可能正按旧配置睡着（`next_fetch` 已排好下一次抓取），
+    /// 所以写完再 poke 一次，让它立刻按新配置重排；poke 失败只说明守护进程
+    /// 不在跑，它下次启动会自己读配置。
+    pub(crate) fn toggle_butler_market(&mut self, cx: &mut Context<Self>) {
+        let next = !self.butler_market_enabled;
+        if let Err(error) = crate::app::set_butler_market_enabled(next) {
+            self.show_toast(
+                format!("市场雷达设置保存失败：{error:#}"),
+                ToastTone::Error,
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+        self.butler_market_enabled = next;
+        // 快照里的雷达状态（下次抓取、事件数）是按配置算的，重载一次才不会
+        // 出现「开关已关、下面还写着下次抓取」。重载成功后 `Loaded` 分支会
+        // 顺带 poke 守护进程，让它按新配置重排下一次抓取。
+        self.reload();
+        self.show_toast(
+            if next {
+                "市场雷达已开启"
+            } else {
+                "市场雷达已关闭"
+            }
+            .to_owned(),
+            ToastTone::Success,
+            cx,
+        );
+        cx.notify();
+    }
+
     fn agent_send(&self, command: AgentCommand) -> Result<(), String> {
         let handle = self
             .agent_handle()
@@ -1422,7 +1553,15 @@ impl AppShell {
                 // `decision_weekday` config, while chrono counts from 0.
                 let weekday = crate::app::weekday_label(now.weekday().num_days_from_monday() + 1);
                 let cli = crate::agent::mns_bin();
-                let prompt = routine::daily_review_prompt(&date, weekday, &report, cli.as_deref());
+                // 手动巡检也用同一份外部环境块：与无人值守巡检口径一致。
+                let env = radar::environment_block(radar::MAX_BRIEF_ITEMS);
+                let prompt = routine::daily_review_prompt_with_env(
+                    &date,
+                    weekday,
+                    &report,
+                    cli.as_deref(),
+                    env.as_deref(),
+                );
                 self.begin_session(
                     format!("巡检 · {date}"),
                     prompt,
@@ -2586,6 +2725,13 @@ fn deliver_notice(cx: &mut App, json: &str) {
         return;
     }
     cx.global_mut::<GuiState>().butler_notice = Some(notice.draft.clone());
+    // 外部简报只进会话与托盘，不占锁屏：它每天 1–2 次，属于「有东西可看」，
+    // 不属于「现在必须知道」。突发市场事件照常弹。
+    if notice.reason == SpeakReason::MarketBrief {
+        ack_notice(cx, &notice.notice_id);
+        refresh_tray(cx);
+        return;
+    }
     // 只对刚产生的开口弹：宿主重启后补递的旧积压不该再响一遍。
     let now = chrono::Local::now();
     let fresh = now.signed_duration_since(notice.at) < chrono::Duration::minutes(5);

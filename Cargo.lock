@@ -4257,7 +4257,7 @@ dependencies = [
 
 [[package]]
 name = "money-never-sleep"
-version = "0.9.1"
+version = "1.0.2"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
@@ -4272,6 +4272,7 @@ dependencies = [
  "objc2 0.6.5",
  "objc2-foundation 0.3.2",
  "objc2-user-notifications",
+ "quick-xml",
  "reqwest",
  "rusqlite",
  "serde",

@@ -13,6 +13,7 @@ pub mod events;
 pub mod expression;
 pub mod memory;
 pub mod orchestrator;
+pub mod radar;
 pub mod review;
 pub mod schedule;
 pub mod session;

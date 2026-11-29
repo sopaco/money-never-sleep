@@ -336,6 +336,25 @@ pub struct Counts {
     pub flows: usize,
 }
 
+/// 市场雷达的状态摘要，只给设置页展示用。
+///
+/// 数字全部来自守护进程落盘的文件（`agent/butler/news/`），这里只读不抓：
+/// 打开设置页不应该发网络请求，也不应该和守护进程抢着写。
+#[derive(Clone, Debug, Default)]
+pub struct RadarStatus {
+    pub enabled: bool,
+    /// 上次抓取，已格式化成 `11-29 12:00（成功）`。
+    pub last_attempt: Option<String>,
+    /// 抓取时的指数一行（`行情（12:00）：…`）。
+    pub market_line: Option<String>,
+    /// 48 小时内达到简报门槛的事件条数。
+    pub recent_events: usize,
+    /// 下一次计划抓取时刻，已格式化；雷达关闭时为 None。
+    pub next_fetch: Option<String>,
+    /// 当前简报时刻，如 `08:10,20:40`。
+    pub brief_times: String,
+}
+
 /// One complete view of the account. The shell loads it off the UI thread and
 /// renders every page from it, so two pages can never disagree about cash.
 #[derive(Clone, Debug)]
@@ -371,6 +390,8 @@ pub struct Snapshot {
     pub freshness: Freshness,
     pub config: ConfigView,
     pub counts: Counts,
+    /// 市场雷达状态（设置页展示；只读落盘文件，不触发抓取）。
+    pub radar: RadarStatus,
 }
 
 impl Snapshot {
@@ -729,6 +750,34 @@ fn snapshot_from_database(db: Database) -> Result<Snapshot> {
         year_txs,
     );
 
+    // 雷达状态只读落盘文件：设置页要能回答「最近抓到了什么」，又不该在
+    // 打开页面时发网络请求。抓取归守护进程，这里只做投影。
+    let radar_config = crate::butler::radar::RadarConfig::load();
+    let radar_now = Local::now();
+    let radar = RadarStatus {
+        enabled: radar_config.enabled,
+        last_attempt: crate::butler::radar::last_attempt().map(|(at, ok)| {
+            let at = at.format("%m-%d %H:%M");
+            let verdict = if ok {
+                "成功"
+            } else {
+                "失败，稍后重试"
+            };
+            format!("{at}（{verdict}）")
+        }),
+        market_line: crate::butler::radar::market_line(),
+        recent_events: crate::butler::radar::briefable_count(radar_now, &radar_config),
+        // 已经该抓了就说「马上」，别显示一个刚过去的时间。
+        next_fetch: crate::butler::radar::next_fetch(radar_now, &radar_config).map(|at| {
+            if at - radar_now <= chrono::Duration::minutes(1) {
+                "马上".to_owned()
+            } else {
+                at.format("%m-%d %H:%M").to_string()
+            }
+        }),
+        brief_times: config.butler.market_brief_times.clone(),
+    };
+
     Ok(Snapshot {
         as_of: today,
         cash,
@@ -755,6 +804,7 @@ fn snapshot_from_database(db: Database) -> Result<Snapshot> {
         freshness,
         config: config_view,
         counts,
+        radar,
     })
 }
 
@@ -1016,13 +1066,99 @@ pub fn set_butler_policy(
         anyhow::bail!("静音时段必须在 0-24 点之间");
     }
     let mut config = AppConfig::load()?;
-    config.butler = crate::config::ButlerConfig {
-        daily_cap,
-        weekly_cap,
-        dedupe_days,
-        quiet_start_hour,
-        quiet_end_hour,
-    };
+    config.butler.daily_cap = daily_cap;
+    config.butler.weekly_cap = weekly_cap;
+    config.butler.dedupe_days = dedupe_days;
+    config.butler.quiet_start_hour = quiet_start_hour;
+    config.butler.quiet_end_hour = quiet_end_hour;
+    config.validate()?;
+    config.save()
+}
+
+/// 设置页提交的市场雷达参数。字段与 `config.butler.market_*` 一一对应，
+/// 传输时整份替换——设置页把全部输入框一次提交，避免「只改了一半」的状态。
+#[derive(Clone, Debug, PartialEq)]
+pub struct MarketPolicy {
+    pub enabled: bool,
+    pub interval_minutes: i64,
+    pub brief_times: String,
+    pub alert_threshold: f64,
+    pub brief_threshold: f64,
+    pub daily_cap: usize,
+    pub weekly_cap: usize,
+    pub min_gap_minutes: i64,
+}
+
+impl Default for MarketPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            interval_minutes: 120,
+            brief_times: "08:10,20:40".to_owned(),
+            alert_threshold: 0.85,
+            brief_threshold: 0.60,
+            daily_cap: 2,
+            weekly_cap: 8,
+            min_gap_minutes: 30,
+        }
+    }
+}
+
+/// 保存市场雷达参数。
+///
+/// 前置校验与 [`set_butler_policy`] 同一套口径：这里给出的错误要能直接显示在
+/// 设置页的 toast 上，`AppConfig::validate` 只是最后一道闸。
+pub fn set_butler_market(policy: &MarketPolicy) -> Result<()> {
+    validate_market_policy(policy)?;
+    let mut config = AppConfig::load()?;
+    config.butler.market_enabled = policy.enabled;
+    config.butler.market_interval_minutes = policy.interval_minutes;
+    config.butler.market_brief_times = policy.brief_times.trim().to_owned();
+    config.butler.market_alert_threshold = policy.alert_threshold;
+    config.butler.market_brief_threshold = policy.brief_threshold;
+    config.butler.market_daily_cap = policy.daily_cap;
+    config.butler.market_weekly_cap = policy.weekly_cap;
+    config.butler.market_min_gap_minutes = policy.min_gap_minutes;
+    config.validate()?;
+    config.save()
+}
+
+/// 纯校验：不碰磁盘，设置页可以在提交前先问一遍。
+pub fn validate_market_policy(policy: &MarketPolicy) -> Result<()> {
+    if !(30..=720).contains(&policy.interval_minutes) {
+        anyhow::bail!("抓取间隔应在 30-720 分钟之间");
+    }
+    if crate::butler::radar::parse_brief_times(&policy.brief_times).is_none() {
+        anyhow::bail!("简报时刻要写成 08:10,20:40 这样的 HH:MM 列表");
+    }
+    if !(0.3..=1.5).contains(&policy.alert_threshold) {
+        anyhow::bail!("突发阈值应在 0.3-1.5 之间");
+    }
+    if !(0.2..=1.5).contains(&policy.brief_threshold) {
+        anyhow::bail!("简报阈值应在 0.2-1.5 之间");
+    }
+    if policy.brief_threshold > policy.alert_threshold {
+        anyhow::bail!("简报阈值不能高于突发阈值");
+    }
+    if policy.daily_cap == 0 {
+        anyhow::bail!("市场类提醒每天至少 1 次");
+    }
+    if policy.weekly_cap < policy.daily_cap {
+        anyhow::bail!("每周上限不能小于每天上限");
+    }
+    if policy.min_gap_minutes < 5 {
+        anyhow::bail!("两条市场提醒的最小间隔至少 5 分钟");
+    }
+    Ok(())
+}
+
+/// 只改开关：设置页的总开关是单独一次点击，不能被某个没填好的输入框拖累。
+pub fn set_butler_market_enabled(enabled: bool) -> Result<()> {
+    let mut config = AppConfig::load()?;
+    if config.butler.market_enabled == enabled {
+        return Ok(());
+    }
+    config.butler.market_enabled = enabled;
     config.validate()?;
     config.save()
 }
@@ -1353,5 +1489,55 @@ mod tests {
         let v2 = evaluate_buy_guardrail("007605", 4000.0, Some(&plan), Some(&rebal2), 100.0, None);
         assert!(v2.oversized, "4000 > 2×(1000+800)=3600");
         assert_eq!(v2.planned_amount, 1800.0);
+    }
+
+    #[test]
+    fn 默认雷达参数本身就是合法的() {
+        // 设置页的「保存」不该在用户什么都没改时失败。
+        assert!(validate_market_policy(&MarketPolicy::default()).is_ok());
+    }
+
+    #[test]
+    fn 雷达参数的越界与自相矛盾会被挡在落盘之前() {
+        let base = MarketPolicy::default();
+
+        let too_fast = MarketPolicy {
+            interval_minutes: 5,
+            ..base.clone()
+        };
+        assert!(validate_market_policy(&too_fast).is_err(), "间隔太短");
+
+        let bad_times = MarketPolicy {
+            brief_times: "08:10;20:40".to_owned(),
+            ..base.clone()
+        };
+        assert!(validate_market_policy(&bad_times).is_err(), "分隔符写错");
+
+        // 简报阈值高于突发阈值：简报永远进不去，属于自相矛盾。
+        let inverted = MarketPolicy {
+            alert_threshold: 0.5,
+            brief_threshold: 0.8,
+            ..base.clone()
+        };
+        assert!(validate_market_policy(&inverted).is_err());
+
+        let zero = MarketPolicy {
+            daily_cap: 0,
+            ..base.clone()
+        };
+        assert!(validate_market_policy(&zero).is_err());
+
+        let weekly_below_daily = MarketPolicy {
+            daily_cap: 4,
+            weekly_cap: 3,
+            ..base.clone()
+        };
+        assert!(validate_market_policy(&weekly_below_daily).is_err());
+
+        let no_gap = MarketPolicy {
+            min_gap_minutes: 0,
+            ..base
+        };
+        assert!(validate_market_policy(&no_gap).is_err());
     }
 }
