@@ -110,6 +110,16 @@ pub fn pp_signed(points: f64) -> String {
     format!("{points:+.1}pp")
 }
 
+/// 追踪天数副标题。样本不足 30 天时补一句，避免把短窗口年化当成真实收益
+/// （CLI `performance` 用同一门槛）。
+pub fn tracking_note(days: i64) -> String {
+    if days < 30 {
+        format!("追踪 {days} 天 · 样本过短")
+    } else {
+        format!("追踪 {days} 天")
+    }
+}
+
 // ── Surfaces ───────────────────────────────────────────────────────────
 
 pub fn card() -> Div {
@@ -238,10 +248,19 @@ pub fn stat_tile(
                 .text_color(rgb(TEXT_TERTIARY))
                 .child(value)
         } else {
+            // 长数字必须单行：折行会让 "+1632388774" / "0.18%" 看起来像两个
+            // 数字。按长度降一档字号，尽量完整放进卡片。
+            let size = match value.chars().count() {
+                0..=10 => 28.,
+                11..=13 => 23.,
+                14..=16 => 20.,
+                _ => 17.,
+            };
             div()
-                .text_size(px(28.))
+                .text_size(px(size))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(TEXT))
+                .whitespace_nowrap()
                 .child(value)
         });
     if let Some((text, tone)) = sub {

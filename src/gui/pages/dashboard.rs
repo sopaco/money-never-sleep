@@ -51,7 +51,7 @@ pub fn render(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElement {
                         Tone::Accent,
                         "金额加权收益 XIRR",
                         data.xirr.map(pct_signed).unwrap_or_else(|| "—".to_owned()),
-                        Some((format!("追踪 {} 天", data.tracking_days), Tone::Muted)),
+                        Some((tracking_note(data.tracking_days), Tone::Muted)),
                         None,
                     ),
                     stat_tile(

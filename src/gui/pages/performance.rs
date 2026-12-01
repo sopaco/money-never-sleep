@@ -38,7 +38,7 @@ pub fn render(shell: &AppShell, _cx: &mut Context<AppShell>) -> AnyElement {
                 Tone::Accent,
                 "XIRR",
                 data.xirr.map(pct_signed).unwrap_or_else(|| "—".to_owned()),
-                Some((format!("追踪 {} 天", data.tracking_days), Tone::Muted)),
+                Some((tracking_note(data.tracking_days), Tone::Muted)),
                 None,
             ),
             stat_tile(

@@ -165,23 +165,70 @@ impl Database {
     }
 
     /// C1 台账启用：首次打开（cash_flows 为空）时写入一条 opening 流水 =
-    /// 当前余额，作为 XIRR 的起点。历史不可重建，note 如实标注。
-    /// 新库余额为 0 也写——标记台账启用日。CREATE TABLE IF NOT EXISTS 原地
-    /// 升级，用户已有数据零接触。
+    /// **期初总资产**（现金 + 持仓市值），作为 XIRR 的起点。
+    ///
+    /// 只写现金余额是不够的：台账启用前买入的持仓同样是已投入本金，漏掉会
+    /// 把 XIRR 的本金基数压小，短窗口下放大成天文数字。历史不可重建，
+    /// note 如实标注。新库余额与持仓都为 0 也写——标记台账启用日。
+    /// CREATE TABLE IF NOT EXISTS 原地升级，用户已有数据零接触。
     fn ensure_cash_flow_opening(&self) -> Result<()> {
         let count: i64 = self
             .conn
             .query_row("SELECT COUNT(*) FROM cash_flows", [], |row| row.get(0))?;
         if count > 0 {
-            return Ok(());
+            return self.repair_cash_flow_opening();
         }
         let balance = self.get_cash_balance()?;
+        let holdings: f64 = self
+            .list_positions()?
+            .iter()
+            .map(Position::market_value_or_cost)
+            .sum();
         let today = Local::now().date_naive();
         self.add_cash_flow(
             today,
-            balance,
+            balance + holdings,
             "opening",
-            Some("台账启用，此前的余额历史不可重建"),
+            Some("台账启用：期初现金 + 持仓市值（此前历史不可重建）"),
+        )?;
+        Ok(())
+    }
+
+    /// 旧版期初只记了现金余额，漏掉当时已有的持仓。若期初与最早一张资产
+    /// 快照同日，快照的总资产就是那天的期初总资产，可精确还原；同日其它
+    /// 外部流水会单独计入 XIRR，需从快照里扣掉。
+    ///
+    /// 只在同日修正：快照日晚于期初日时，差额混着跟踪期收益，改期初等于
+    /// 把收益挪进本金，宁可不动。修正幂等，金额已一致时不写库。
+    fn repair_cash_flow_opening(&self) -> Result<()> {
+        let series = self.portfolio_snapshot_series()?;
+        let Some(&(snapshot_date, snapshot_total)) = series.first() else {
+            return Ok(());
+        };
+        let flows = self.all_cash_flows()?;
+        let Some(opening) = flows.first() else {
+            return Ok(());
+        };
+        if opening.kind != "opening" || opening.flow_date != snapshot_date {
+            return Ok(());
+        }
+        let same_day: f64 = flows
+            .iter()
+            .skip(1)
+            .filter(|flow| flow.flow_date == snapshot_date)
+            .map(|flow| flow.amount)
+            .sum();
+        let corrected = snapshot_total - same_day;
+        if corrected <= 0.0 || (corrected - opening.amount).abs() < 0.005 {
+            return Ok(());
+        }
+        self.conn.execute(
+            "UPDATE cash_flows SET amount = ?, note = ? WHERE id = ?",
+            params![
+                corrected,
+                "期初修正：改为台账启用日的总资产（现金 + 持仓），按当日快照还原",
+                opening.id
+            ],
         )?;
         Ok(())
     }
@@ -901,5 +948,69 @@ mod tests {
         reader_handle.join().expect("读者线程退出");
         drop(writer);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    fn memory_db() -> Database {
+        let db = Database {
+            conn: Connection::open_in_memory().expect("in-memory db"),
+        };
+        db.init_tables().expect("schema");
+        db
+    }
+
+    #[test]
+    fn 期初流水包含台账启用前的持仓市值() {
+        let db = memory_db();
+        db.set_cash_balance(2919.40).expect("现金余额");
+        db.conn
+            .execute(
+                "INSERT INTO positions
+                 (asset_code, asset_name, category, shares, cost_price, current_price, first_buy_date)
+                 VALUES ('007605', '嘉实', 'A股', 1000.0, 1.0, 2.0, '2026-07-16')",
+                [],
+            )
+            .expect("既有持仓");
+
+        db.ensure_cash_flow_opening().expect("期初流水");
+        let flows = db.all_cash_flows().expect("读台账");
+        assert_eq!(flows.len(), 1);
+        assert!((flows[0].amount - 4919.40).abs() < 0.01);
+        assert_eq!(flows[0].kind, "opening");
+    }
+
+    #[test]
+    fn 旧版现金期初按同日快照修正为总资产且幂等() {
+        let db = memory_db();
+        let day = NaiveDate::from_ymd_opt(2026, 11, 8).expect("日期");
+        db.add_cash_flow(day, 2919.40, "opening", Some("台账启用"))
+            .expect("旧版期初");
+        db.upsert_portfolio_snapshot(day, 2919.40, 6822.10, 9741.50, None)
+            .expect("同日快照");
+
+        db.ensure_cash_flow_opening().expect("首次修正");
+        let first = db.all_cash_flows().expect("读台账")[0].amount;
+        assert!((first - 9741.50).abs() < 0.01);
+
+        db.ensure_cash_flow_opening().expect("再次打开");
+        let again = db.all_cash_flows().expect("读台账")[0].amount;
+        assert!((again - 9741.50).abs() < 0.01, "修正必须幂等");
+    }
+
+    #[test]
+    fn 快照日晚于期初时不做期初修正() {
+        let db = memory_db();
+        let opening_day = NaiveDate::from_ymd_opt(2026, 11, 1).expect("日期");
+        let snapshot_day = NaiveDate::from_ymd_opt(2026, 11, 8).expect("日期");
+        db.add_cash_flow(opening_day, 2919.40, "opening", Some("台账启用"))
+            .expect("期初");
+        db.upsert_portfolio_snapshot(snapshot_day, 2919.40, 6822.10, 9800.0, None)
+            .expect("快照");
+
+        db.ensure_cash_flow_opening().expect("打开");
+        let amount = db.all_cash_flows().expect("读台账")[0].amount;
+        assert!(
+            (amount - 2919.40).abs() < 0.01,
+            "跨日差额混着收益，不能当成期初本金"
+        );
     }
 }
