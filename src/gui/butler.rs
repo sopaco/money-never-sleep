@@ -96,6 +96,16 @@ pub(crate) struct ButlerView {
     pending_notice_frames: u32,
     /// 最近一帧快照的服务实例。`None` = 还没收到过任何快照。
     snapshot_instance: Option<u64>,
+    /// 打开后的首次定位是否已经做过。
+    ///
+    /// 窗口刚开时副本是空的、滚动手柄也还没绑定过元素，第一帧快照到了才
+    /// 知道该停在哪：默认停在最后一条消息上（正常聊天框的直觉），点系统
+    /// 通知进来时停在通知那条。定位过一次之后只按「是否贴底」跟随新内容，
+    /// 不再把往上翻的读者强行拉回底部。
+    positioned: bool,
+    /// 有新内容落在视口下方、但读者正在往上翻：给一个「回到最新」浮标，
+    /// 而不是把正在读的位置拽走。滚回底部或重新跟随时清掉。
+    unseen: bool,
     /// 回答来源的一行说明。只在退回模板时出现，避免每句都挂个来源标签。
     hint: Option<String>,
     /// 从系统通知点进来的那一条。窗口开着时再点一次会换到这里，不重开。
@@ -159,6 +169,8 @@ impl ButlerView {
             pending_notice: None,
             pending_notice_frames: 0,
             snapshot_instance: None,
+            positioned: false,
+            unseen: false,
             hint: None,
             notice_focus: None,
             attached: Vec::new(),
@@ -182,13 +194,16 @@ impl ButlerView {
     /// 解析等定位的通知。定位不到就等下一帧快照——但最多等两帧：第一帧
     /// 可能是挂载帧，待并积压还没并进会话；两帧之后仍没有，送达审计里的
     /// 原文（或「已不在会话里」）就是最终答案，不能无限等下去。
-    fn resolve_pending_notice(&mut self, cx: &mut Context<Self>) {
+    ///
+    /// 返回本帧是否已经把视口放到通知那条消息上（打开窗口后的首次定位据此
+    /// 决定要不要改停到底部）。
+    fn resolve_pending_notice(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(id) = self.pending_notice.clone() else {
-            return;
+            return false;
         };
         let index = notice_index(&self.session.messages, &id);
         if index.is_none() && self.pending_notice_frames < 2 {
-            return;
+            return false;
         }
         // 会话里找得到就用会话；找不到时送达审计（notices.jsonl）里可能
         // 还留着原文——被 200 条上限裁掉的旧通知靠它给出横幅文案。
@@ -213,6 +228,7 @@ impl ButlerView {
         self.pending_notice = None;
         self.notice_focus = Some(NoticeFocus { index, at, text });
         cx.notify();
+        index.is_some()
     }
 
     /// 带着一份巡检报告进来（巡检页的接力入口）。
@@ -490,7 +506,9 @@ impl ButlerView {
             Signal::ChatDelta { text } => {
                 if self.waiting {
                     self.stream_buffer.push_str(&text);
-                    self.follow_stream();
+                    if !self.follow_latest() {
+                        self.unseen = true;
+                    }
                     cx.notify();
                 }
             }
@@ -518,11 +536,26 @@ impl ButlerView {
         if self.pending_notice.is_some() {
             self.pending_notice_frames += 1;
         }
-        // 新消息落地才跟随滚动；首帧不动，保持「按存档打开」的旧行为。
-        if grew {
-            self.scroll.scroll_to_bottom();
+        // 通知定位优先于「停到最后一条」：刚点过系统通知时不该先跳到底部
+        // 再弹回那条。通知 id 还没解析出来（挂载帧）就先不动，等下一帧。
+        let notice_located = self.resolve_pending_notice(cx);
+        if !self.positioned {
+            if notice_located {
+                self.positioned = true;
+            } else if self.pending_notice.is_none() {
+                // 打开窗口后停在最后一条消息上：正常聊天框的直觉，不该让
+                // 用户每次从最上面往下翻。
+                self.scroll.scroll_to_bottom();
+                self.positioned = true;
+                self.unseen = false;
+            }
+        } else if grew && !notice_located {
+            // 新消息落地时跟随，但只在读者仍贴着底部时——往上翻看旧消息
+            // 不打扰（与流式增量同一条规则），改给一个「回到最新」浮标。
+            if !self.follow_latest() {
+                self.unseen = true;
+            }
         }
-        self.resolve_pending_notice(cx);
         cx.notify();
     }
 
@@ -853,16 +886,61 @@ impl ButlerView {
         }
         self.attached.clear();
         self.picker_open = false;
+        // 自己刚说的话要看得见：发送成功就贴到底部，哪怕之前正在往上翻。
+        self.scroll.scroll_to_bottom();
+        self.unseen = false;
         cx.notify();
     }
 
-    /// 流式期间的跟随滚动：正文在长，贴底就跟着走；用户往上翻了就不打扰。
-    /// 与主界面 `follow_review` 同一条规则。
-    fn follow_stream(&self) {
+    /// 跟随最新内容：正文在长或新消息落地时，贴底就跟着走；用户往上翻了
+    /// 就不打扰。与主界面 `follow_review` 同一条规则。
+    ///
+    /// 返回是否真的跟到了底部——没跟的时候调用方要记下「下面还有新内容」，
+    /// 让界面给出「回到最新」浮标。
+    fn follow_latest(&mut self) -> bool {
         let near_bottom = self.scroll.max_offset().y + self.scroll.offset().y <= px(96.);
         if near_bottom {
             self.scroll.scroll_to_bottom();
         }
+        near_bottom
+    }
+
+    /// 「回到最新」浮标：读者往上翻时新内容落到视口下方，给一个一键回底的
+    /// 入口，而不是把正在读的位置拽走。
+    fn jump_latest(&self, cx: &mut Context<Self>) -> Div {
+        div()
+            .absolute()
+            .left(px(0.))
+            .right(px(0.))
+            .bottom(px(12.))
+            .h_flex()
+            .justify_center()
+            .child(
+                div()
+                    .id("butler-jump-latest")
+                    .debug_selector(|| "butler-jump-latest".to_owned())
+                    .h_flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .px(px(11.))
+                    .py(px(5.))
+                    .rounded(px(999.))
+                    .bg(rgb(SURFACE))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .shadow(shadow_card())
+                    .text_size(px(12.5))
+                    .text_color(rgb(TEXT_SECONDARY))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(LAYER)).text_color(rgb(TEXT)))
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.scroll.scroll_to_bottom();
+                        view.unseen = false;
+                        cx.notify();
+                    }))
+                    .child(div().text_size(px(13.)).child(IconName::ArrowDown))
+                    .child("回到最新"),
+            )
     }
 
     /// 清空会话：两次确认后把意图递给守护进程。磁盘上的真相（存档、
@@ -911,6 +989,13 @@ impl Render for ButlerView {
             }
             self.last_input = value;
         }
+        // 已经滚回底部就清掉「下面还有新内容」的标记：浮标只提示没看的
+        // 内容，不该在读者翻回底部后继续挂着。滚动事件本身会触发重绘，
+        // 所以这里只需清状态，不必再 notify。
+        if self.scroll.max_offset().y + self.scroll.offset().y <= px(96.) {
+            self.unseen = false;
+        }
+        let jump_latest = self.unseen && !self.picker_open;
         let headline = expression::headline(&self.facts);
         let decision = if self.facts.decision_day {
             "今天是决策日"
@@ -1120,6 +1205,7 @@ impl Render for ButlerView {
                             .flex_1()
                             .min_h(px(0.))
                             .child(stream)
+                            .children(jump_latest.then(|| self.jump_latest(cx)))
                             .children(self.picker_open.then(|| self.review_picker(cx))),
                     )
                     .child(
@@ -1500,7 +1586,7 @@ mod tests {
     use crate::butler::session::{Message, Role, Session};
     use crate::ipc::Signal;
     use chrono::Local;
-    use gpui_kit::{Entity, TestAppContext};
+    use gpui_kit::{Entity, TestAppContext, point, px};
 
     fn facts() -> AccountFacts {
         AccountFacts {
@@ -1586,6 +1672,159 @@ mod tests {
         let changed_again =
             cx.update(|_, cx| view.update(cx, |view, cx| view.apply_facts(facts_now.clone(), cx)));
         assert!(!changed_again, "同一份事实不该再通知一次");
+    }
+
+    /// 长会话：足够多的长消息，窗口装不下，滚动条才有意义。
+    fn long_session() -> Session {
+        let line = "管家回答会换行，长会话才需要滚动条。".repeat(12);
+        let mut session = Session::default();
+        for index in 0..40 {
+            session.push(Message::butler(
+                Local::now(),
+                format!("第{index}条：{line}"),
+            ));
+            session.push(Message::user(Local::now(), format!("追问 {index}：{line}")));
+        }
+        session
+    }
+
+    /// 打开窗口后第一帧快照直接停在最后一条：不该让用户每次从最上面往下翻。
+    #[gpui_kit::test]
+    fn 第一帧快照停在最后一条消息(cx: &mut TestAppContext) {
+        let (view, cx) = open(cx, facts());
+        let session = long_session();
+        view.update(cx, |view, cx| {
+            view.handle_signal(
+                Signal::ChatSnapshot {
+                    json: snapshot_json(&session, false, "", None),
+                },
+                cx,
+            );
+        });
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        view.update(cx, |view, _| {
+            assert!(
+                view.scroll.max_offset().y > px(0.),
+                "会话应长到需要滚动，测试才有意义"
+            );
+            assert_eq!(
+                view.scroll.offset().y,
+                -view.scroll.max_offset().y,
+                "首帧应贴在最后一条上"
+            );
+        });
+    }
+
+    /// 往上翻着看旧消息时，新消息落地不该把视口抢回底部。
+    #[gpui_kit::test]
+    fn 新消息不抢走上翻的视口(cx: &mut TestAppContext) {
+        let (view, cx) = open(cx, facts());
+        let mut session = long_session();
+        view.update(cx, |view, cx| {
+            view.handle_signal(
+                Signal::ChatSnapshot {
+                    json: snapshot_json(&session, false, "", None),
+                },
+                cx,
+            );
+        });
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        // 模拟用户往上翻。
+        view.update(cx, |view, _| {
+            view.scroll.set_offset(point(px(0.), -px(200.)));
+        });
+        session.push(Message::butler(Local::now(), "新落地的一条"));
+
+        view.update(cx, |view, cx| {
+            view.handle_signal(
+                Signal::ChatSnapshot {
+                    json: snapshot_json(&session, false, "", None),
+                },
+                cx,
+            );
+        });
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        view.update(cx, |view, _| {
+            assert_eq!(
+                view.scroll.offset().y,
+                -px(200.),
+                "用户的滚动位置应保持不动"
+            );
+        });
+        // 有内容落在下面时给一个浮标，而不是把视口抢回底部。
+        let center = cx
+            .debug_bounds("butler-jump-latest")
+            .expect("上翻时新内容应给出「回到最新」浮标")
+            .center();
+        cx.simulate_click(center, gpui_kit::Modifiers::none());
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        view.update(cx, |view, _| {
+            assert_eq!(
+                view.scroll.offset().y,
+                -view.scroll.max_offset().y,
+                "点浮标应回到最后一条"
+            );
+            assert!(!view.unseen, "回到最新后标记应清掉");
+        });
+        assert!(
+            cx.debug_bounds("butler-jump-latest").is_none(),
+            "回到底部后浮标应消失"
+        );
+    }
+
+    /// 自己发出去的话要看得见：发送成功即贴回底部，哪怕之前正在往上翻。
+    #[gpui_kit::test]
+    fn 发送后贴回底部(cx: &mut TestAppContext) {
+        let (view, cx) = open(cx, facts());
+        let mut uplink = view.update(cx, |view, _| fake_link(view));
+        let session = long_session();
+        view.update(cx, |view, cx| {
+            view.handle_signal(
+                Signal::ChatSnapshot {
+                    json: snapshot_json(&session, false, "", None),
+                },
+                cx,
+            );
+        });
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        view.update(cx, |view, _| {
+            view.scroll.set_offset(point(px(0.), -px(200.)));
+        });
+
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.input
+                    .update(cx, |input, cx| input.set_value("再看一眼", window, cx));
+                view.send(window, cx);
+            });
+        });
+        expect_chat_send(&mut uplink, "再看一眼");
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        view.update(cx, |view, _| {
+            assert_eq!(
+                view.scroll.offset().y,
+                -view.scroll.max_offset().y,
+                "发送后应贴回最后一条"
+            );
+        });
     }
 
     #[gpui_kit::test]
