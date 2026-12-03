@@ -55,6 +55,19 @@ fn tune(conn: &Connection) {
     }
 }
 
+/// 把可选的交易日期解析成落库用的 `YYYY-MM-DD`。
+///
+/// 传 `None` 取今天；未来日期一律拒绝——补录只能用过去的日期，否则
+/// 最短持有期与回撤序列会把尚未发生的事算成已经发生。
+fn resolve_trade_date(on: Option<chrono::NaiveDate>) -> Result<String> {
+    let today = Local::now().date_naive();
+    let day = on.unwrap_or(today);
+    if day > today {
+        anyhow::bail!("交易日期 {day} 晚于今天 {today}：不能记录尚未发生的交易");
+    }
+    Ok(day.format("%Y-%m-%d").to_string())
+}
+
 impl Database {
     pub fn open() -> Result<Self> {
         Self::open_at(&crate::config::AppConfig::db_path()?)
@@ -487,12 +500,19 @@ impl Database {
         }
     }
 
+    /// 记一笔买入。
+    ///
+    /// `on` 是这笔交易**实际发生**的日期，不是录入日期：场外基金 T+1 才出
+    /// 确认份额，用户几乎不可能当天记完。传 `None` 表示「就是现在」。
+    /// 交易日期同时决定 `first_buy_date` 与 `transactions.tx_date`——最短
+    /// 持有期、费用估算、XIRR 现金流日都从这里读，晚一天记账会连带错一天。
     pub fn buy_position(
         &self,
         code: &str,
         shares: f64,
         price: f64,
         note: Option<&str>,
+        on: Option<chrono::NaiveDate>,
     ) -> Result<()> {
         if shares <= 0.0 {
             anyhow::bail!("买入份额必须为正数");
@@ -506,7 +526,7 @@ impl Database {
             .with_context(|| format!("未找到资产: {}", code))?;
 
         let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-        let today = Local::now().format("%Y-%m-%d").to_string();
+        let trade_date = resolve_trade_date(on)?;
         let amount = shares * price;
 
         let balance = self.get_cash_balance()?;
@@ -522,11 +542,15 @@ impl Database {
             price
         };
 
-        let first_buy_date = if pos.shares == 0.0 {
-            today.clone()
-        } else {
-            pos.first_buy_date.clone()
-        };
+        // 建仓日期取更早的那个：补录一笔更早的买入时，仓位实际是从那天
+        // 开始的。若只认「首次写入时间」，补录会把已持有天数算短，卖出时
+        // 的赎回费档位与最短持有期检查都会跟着错。
+        let first_buy_date =
+            if pos.shares == 0.0 || trade_date.as_str() < pos.first_buy_date.as_str() {
+                trade_date.clone()
+            } else {
+                pos.first_buy_date.clone()
+            };
 
         let tx = self
             .conn
@@ -547,7 +571,7 @@ impl Database {
             // note 只由 GUI 冷静期护栏写入（计划外冷静：/过热冷静：前缀）；
             // CLI 记买入传 None，保持既有行为不变。
             "INSERT INTO transactions (type, asset_code, shares, price, amount, tx_date, note) VALUES ('buy', ?, ?, ?, ?, ?, ?)",
-            params![code, shares, price, amount, today, note],
+            params![code, shares, price, amount, trade_date, note],
         )?;
 
         tx.commit().with_context(|| "提交事务失败")?;
@@ -555,7 +579,15 @@ impl Database {
         Ok(())
     }
 
-    pub fn sell_position(&self, code: &str, shares: f64, price: f64) -> Result<()> {
+    /// 记一笔卖出。`on` 口径同 [`Database::buy_position`]：交易实际发生日，
+    /// 而非录入日。卖出日不得早于建仓日，否则持有天数会变成负数。
+    pub fn sell_position(
+        &self,
+        code: &str,
+        shares: f64,
+        price: f64,
+        on: Option<chrono::NaiveDate>,
+    ) -> Result<()> {
         if shares <= 0.0 {
             anyhow::bail!("卖出份额必须为正数");
         }
@@ -577,7 +609,14 @@ impl Database {
 
         let actual_shares = shares.min(pos.shares); // 防止浮点误差
         let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-        let today = Local::now().format("%Y-%m-%d").to_string();
+        let trade_date = resolve_trade_date(on)?;
+        if trade_date.as_str() < pos.first_buy_date.as_str() {
+            anyhow::bail!(
+                "卖出日期 {} 早于建仓日 {}：持有天数会是负数",
+                trade_date,
+                pos.first_buy_date
+            );
+        }
         let amount = actual_shares * price;
         let new_shares = pos.shares - actual_shares;
 
@@ -600,7 +639,7 @@ impl Database {
 
         tx.execute(
             "INSERT INTO transactions (type, asset_code, shares, price, amount, tx_date) VALUES ('sell', ?, ?, ?, ?, ?)",
-            params![code, actual_shares, price, amount, today],
+            params![code, actual_shares, price, amount, trade_date],
         )?;
 
         tx.commit().with_context(|| "提交事务失败")?;
@@ -956,6 +995,76 @@ mod tests {
         };
         db.init_tables().expect("schema");
         db
+    }
+
+    #[test]
+    fn 买入按指定日期落库并回退建仓日() {
+        let db = memory_db();
+        db.add_position("007605", "纳指联接", "us_stocks")
+            .expect("标的");
+        db.set_cash_balance(10_000.0).expect("现金");
+
+        let past = NaiveDate::from_ymd_opt(2026, 11, 20).expect("日期");
+        db.buy_position("007605", 100.0, 1.2, None, Some(past))
+            .expect("买入");
+
+        let tx_date: String = db
+            .conn
+            .query_row(
+                "SELECT tx_date FROM transactions ORDER BY id DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .expect("流水");
+        assert_eq!(tx_date, "2026-11-20", "流水日期应取交易发生日");
+
+        let first_buy: String = db
+            .conn
+            .query_row(
+                "SELECT first_buy_date FROM positions WHERE asset_code = '007605'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("持仓");
+        assert_eq!(
+            first_buy, "2026-11-20",
+            "建仓日应回退到补录的成交日，否则持有天数会算短"
+        );
+    }
+
+    #[test]
+    fn 未来的交易日期被拒绝() {
+        let db = memory_db();
+        db.add_position("007605", "纳指联接", "us_stocks")
+            .expect("标的");
+        db.set_cash_balance(10_000.0).expect("现金");
+
+        let future = Local::now().date_naive() + chrono::Duration::days(1);
+        let error = db
+            .buy_position("007605", 10.0, 1.0, None, Some(future))
+            .expect_err("未来日期必须被拒");
+        assert!(
+            error.to_string().contains("不能记录尚未发生的交易"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn 卖出日期早于建仓日被拒绝() {
+        let db = memory_db();
+        db.add_position("007605", "纳指联接", "us_stocks")
+            .expect("标的");
+        db.set_cash_balance(10_000.0).expect("现金");
+
+        let bought = NaiveDate::from_ymd_opt(2026, 11, 20).expect("日期");
+        db.buy_position("007605", 100.0, 1.2, None, Some(bought))
+            .expect("买入");
+
+        let too_early = NaiveDate::from_ymd_opt(2026, 11, 10).expect("日期");
+        let error = db
+            .sell_position("007605", 10.0, 1.3, Some(too_early))
+            .expect_err("早于建仓日的卖出会算出负持有天数");
+        assert!(error.to_string().contains("早于建仓日"), "{error}");
     }
 
     #[test]

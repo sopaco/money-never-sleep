@@ -214,11 +214,19 @@ pub(crate) enum CashKind {
     Withdraw,
 }
 
+/// 交易表单。
+///
+/// 金额 / 份额 / 净值三个数满足 `金额 = 份额 × 净值`，用户手上通常只有
+/// 其中两个（申购确认单给的是金额 + 份额），因此三者都是输入口：填两个，
+/// 第三个自动推出来。
 pub(crate) struct TradeForm {
     pub side: TradeSide,
     pub code: Entity<InputState>,
+    pub amount: Entity<InputState>,
     pub shares: Entity<InputState>,
     pub price: Entity<InputState>,
+    /// 交易实际发生日（YYYY-MM-DD）。默认今天，可改成补录日期。
+    pub date: Entity<InputState>,
     pub error: Option<String>,
 }
 
@@ -241,6 +249,9 @@ pub(crate) struct GuardrailForm {
     pub shares_text: String,
     pub price_text: String,
     pub amount: f64,
+    /// 与买入表单同源，冷静期层不重置用户填过的交易日期。
+    pub date_text: String,
+    pub on: Option<chrono::NaiveDate>,
     pub verdict: BuyGuardrail,
     pub reason: Entity<InputState>,
     pub error: Option<String>,
@@ -517,6 +528,16 @@ pub(crate) struct AppShell {
     pub(crate) load_error: Option<String>,
     pub(crate) loading: bool,
     pub(crate) refreshing: bool,
+    /// 刷新的当前阶段（「正在更新价格 3/6」）。只在 `refreshing` 时有值。
+    pub(crate) refresh_stage: Option<String>,
+    /// 最近一次刷新没取到价格的标的。留在界面上而不是只写 stderr：
+    /// Finder 启动的应用没有终端，失败必须能被看见，也要能被关掉。
+    pub(crate) refresh_failures: Vec<crate::quote::PriceFailure>,
+    /// 设置页的字段级校验错误（key 是字段名）。
+    ///
+    /// 只弹一条全局 toast 时，用户不知道是哪一个框填错了；数字框有八个，
+    /// 逐个试错的成本比直接标出来高得多。
+    pub(crate) field_errors: std::collections::BTreeMap<&'static str, String>,
     pub(crate) toast: Option<Toast>,
     /// Incremented for every message; see `Toast::id`.
     toast_seq: u64,
@@ -693,6 +714,9 @@ impl AppShell {
             load_error: None,
             loading: true,
             refreshing: false,
+            refresh_stage: None,
+            refresh_failures: Vec::new(),
+            field_errors: std::collections::BTreeMap::new(),
             toast: None,
             toast_seq: 0,
             dialog: None,
@@ -813,8 +837,12 @@ impl AppShell {
             return;
         }
         self.refreshing = true;
+        self.refresh_stage = Some("正在读取持仓…".to_owned());
+        // 上一轮的失败明细属于上一轮，新的一次刷新从干净状态开始。
+        self.refresh_failures.clear();
         if let Err(error) = self.jobs.send(Request::Refresh) {
             self.refreshing = false;
+            self.refresh_stage = None;
             self.show_toast(error, ToastTone::Error, cx);
         }
         cx.notify();
@@ -1051,8 +1079,14 @@ impl AppShell {
         cx.notify();
     }
 
+    /// 某个设置字段的校验错误（设置页渲染时用）。
+    pub(crate) fn field_error(&self, key: &str) -> Option<&str> {
+        self.field_errors.get(key).map(String::as_str)
+    }
+
     pub(crate) fn save_monthly(&mut self, cx: &mut Context<Self>) {
         let raw = self.monthly.read(cx).value().trim().to_owned();
+        self.field_errors.remove("monthly");
         match parse_number(&raw) {
             Some(amount) if amount >= 0.0 => {
                 if let Err(error) = self.jobs.send(Request::SetMonthly(amount)) {
@@ -1060,11 +1094,10 @@ impl AppShell {
                 }
             }
             _ => {
-                self.show_toast(
-                    "每月定投金额必须是非负数字".to_owned(),
-                    ToastTone::Error,
-                    cx,
-                );
+                // 标在字段下方：月度定投是这一页最常改的数字，只弹 toast
+                // 的话用户得自己猜是哪个框。
+                self.field_errors
+                    .insert("monthly", "需要非负数字，例如 3000".to_owned());
             }
         }
         cx.notify();
@@ -1075,24 +1108,62 @@ impl AppShell {
     /// 这样错误信息能落在 toast 上，而不是等下次启动才暴露。
     pub(crate) fn save_butler_policy(&mut self, cx: &mut Context<Self>) {
         let value = |input: &Entity<InputState>| input.read(cx).value().trim().to_owned();
-        let daily = value(&self.butler_daily).parse::<usize>();
-        let weekly = value(&self.butler_weekly).parse::<usize>();
-        let dedupe = value(&self.butler_dedupe).parse::<i64>();
-        let quiet_start = value(&self.butler_quiet_start).parse::<u32>();
-        let quiet_end = value(&self.butler_quiet_end).parse::<u32>();
-        let (Ok(daily), Ok(weekly), Ok(dedupe), Ok(quiet_start), Ok(quiet_end)) =
+        let daily_text = value(&self.butler_daily);
+        let weekly_text = value(&self.butler_weekly);
+        let dedupe_text = value(&self.butler_dedupe);
+        let quiet_start_text = value(&self.butler_quiet_start);
+        let quiet_end_text = value(&self.butler_quiet_end);
+
+        const KEYS: [&str; 5] = [
+            "butler_daily",
+            "butler_weekly",
+            "butler_dedupe",
+            "butler_quiet_start",
+            "butler_quiet_end",
+        ];
+        for key in KEYS {
+            self.field_errors.remove(key);
+        }
+
+        // 逐字段校验并把错的那一框标出来：五个数字框一起提交时，
+        // 「频控参数必须是非负整数」对用户没有定位价值。
+        let (daily, weekly, dedupe, quiet_start, quiet_end) = {
+            let errors = &mut self.field_errors;
+            let mut read = |key: &'static str, text: &str, low: i64, high: i64| -> Option<i64> {
+                match text.parse::<i64>() {
+                    Ok(value) if (low..=high).contains(&value) => Some(value),
+                    Ok(_) => {
+                        errors.insert(key, format!("需在 {low}–{high} 之间"));
+                        None
+                    }
+                    Err(_) => {
+                        errors.insert(key, "需要整数".to_owned());
+                        None
+                    }
+                }
+            };
+            (
+                read("butler_daily", &daily_text, 0, 1000),
+                read("butler_weekly", &weekly_text, 0, 10000),
+                read("butler_dedupe", &dedupe_text, 0, 365),
+                read("butler_quiet_start", &quiet_start_text, 0, 24),
+                read("butler_quiet_end", &quiet_end_text, 0, 24),
+            )
+        };
+
+        let (Some(daily), Some(weekly), Some(dedupe), Some(quiet_start), Some(quiet_end)) =
             (daily, weekly, dedupe, quiet_start, quiet_end)
         else {
-            self.show_toast("频控参数必须是非负整数".to_owned(), ToastTone::Error, cx);
             cx.notify();
             return;
         };
+
         if let Err(error) = self.jobs.send(Request::SetButlerPolicy {
-            daily_cap: daily,
-            weekly_cap: weekly,
+            daily_cap: daily as usize,
+            weekly_cap: weekly as usize,
             dedupe_days: dedupe,
-            quiet_start_hour: quiet_start,
-            quiet_end_hour: quiet_end,
+            quiet_start_hour: quiet_start as u32,
+            quiet_end_hour: quiet_end as u32,
         }) {
             self.show_toast(error, ToastTone::Error, cx);
         }
@@ -1100,45 +1171,91 @@ impl AppShell {
     }
 
     /// 保存市场雷达参数。校验口径与 CLI 一致（`app::set_butler_market`），
-    /// 这里先把数字解析掉，好让「填了字母」这类错误当场变成 toast。
+    /// 这里先把数字解析掉，好让「填了字母」这类错误当场标在对应的框上。
     pub(crate) fn save_butler_market(&mut self, cx: &mut Context<Self>) {
         let value = |input: &Entity<InputState>| input.read(cx).value().trim().to_owned();
-        let interval = value(&self.butler_market_interval).parse::<i64>();
-        let alert = value(&self.butler_market_alert).parse::<f64>();
-        let brief = value(&self.butler_market_brief).parse::<f64>();
-        let daily = value(&self.butler_market_daily).parse::<usize>();
-        let weekly = value(&self.butler_market_weekly).parse::<usize>();
-        let gap = value(&self.butler_market_gap).parse::<i64>();
-        let (Ok(interval), Ok(alert), Ok(brief), Ok(daily), Ok(weekly), Ok(gap)) =
+        let interval_text = value(&self.butler_market_interval);
+        let alert_text = value(&self.butler_market_alert);
+        let brief_text = value(&self.butler_market_brief);
+        let daily_text = value(&self.butler_market_daily);
+        let weekly_text = value(&self.butler_market_weekly);
+        let gap_text = value(&self.butler_market_gap);
+
+        const KEYS: [&str; 7] = [
+            "market_interval",
+            "market_alert",
+            "market_brief",
+            "market_daily",
+            "market_weekly",
+            "market_gap",
+            "market_times",
+        ];
+        for key in KEYS {
+            self.field_errors.remove(key);
+        }
+
+        let (interval, alert, brief, daily, weekly, gap) = {
+            let errors = &mut self.field_errors;
+            let mut read = |key: &'static str,
+                            text: &str,
+                            low: f64,
+                            high: f64,
+                            integer: bool|
+             -> Option<f64> {
+                match text.parse::<f64>() {
+                    Ok(v)
+                        if v.is_finite()
+                            && v >= low
+                            && v <= high
+                            && (!integer || v.fract() == 0.0) =>
+                    {
+                        Some(v)
+                    }
+                    Ok(_) => {
+                        errors.insert(key, format!("需在 {low}–{high} 之间"));
+                        None
+                    }
+                    Err(_) => {
+                        errors.insert(key, "需要数字".to_owned());
+                        None
+                    }
+                }
+            };
+            (
+                read("market_interval", &interval_text, 5.0, 1440.0, true),
+                read("market_alert", &alert_text, 0.0, 1.5, false),
+                read("market_brief", &brief_text, 0.0, 1.5, false),
+                read("market_daily", &daily_text, 0.0, 1000.0, true),
+                read("market_weekly", &weekly_text, 0.0, 10000.0, true),
+                read("market_gap", &gap_text, 0.0, 1440.0, true),
+            )
+        };
+
+        let (Some(interval), Some(alert), Some(brief), Some(daily), Some(weekly), Some(gap)) =
             (interval, alert, brief, daily, weekly, gap)
         else {
-            self.show_toast(
-                "抓取间隔、阈值与额度都要填数字".to_owned(),
-                ToastTone::Error,
-                cx,
-            );
             cx.notify();
             return;
         };
+
         let times = value(&self.butler_market_times);
         if crate::butler::radar::parse_brief_times(&times).is_none() {
-            self.show_toast(
-                "简报时刻要写成 08:10,20:40 这样的 HH:MM 列表".to_owned(),
-                ToastTone::Error,
-                cx,
+            self.field_errors.insert(
+                "market_times",
+                "写成 08:10,20:40 这样的 HH:MM 列表".to_owned(),
             );
             cx.notify();
             return;
         }
         let policy = crate::app::MarketPolicy {
             enabled: self.butler_market_enabled,
-            interval_minutes: interval,
+            interval_minutes: interval as i64,
             brief_times: times,
             alert_threshold: alert,
             brief_threshold: brief,
-            daily_cap: daily,
-            weekly_cap: weekly,
-            min_gap_minutes: gap,
+            daily_cap: daily as usize,
+            weekly_cap: weekly as usize,
+            min_gap_minutes: gap as i64,
         };
         if let Err(error) = self.jobs.send(Request::SetButlerMarket(Box::new(policy))) {
             self.show_toast(error, ToastTone::Error, cx);
@@ -1502,8 +1619,14 @@ impl AppShell {
                 self.load_error = Some(error);
                 self.loading = false;
             }
+            JobEvent::RefreshProgress(stage) => {
+                self.refresh_stage = Some(stage);
+                cx.notify();
+            }
             JobEvent::Refreshed(Ok(outcome)) => {
                 self.refreshing = false;
+                self.refresh_stage = None;
+                self.refresh_failures = outcome.price_failures.clone();
                 let mut text = outcome.summary();
                 if let Some(error) = &outcome.price_error {
                     text.push_str(&format!("；{error}"));
@@ -1511,10 +1634,18 @@ impl AppShell {
                 if let Some(error) = &outcome.fgi_error {
                     text.push_str(&format!("；情绪数据：{error}"));
                 }
-                self.show_toast(text, ToastTone::Success, cx);
+                // 有标的没取到价：这是一条要留在页面上的警告，不是一闪
+                // 而过的成功提示。
+                let tone = if outcome.price_failures.is_empty() && outcome.fgi_error.is_none() {
+                    ToastTone::Success
+                } else {
+                    ToastTone::Error
+                };
+                self.show_toast(text, tone, cx);
             }
             JobEvent::Refreshed(Err(error)) => {
                 self.refreshing = false;
+                self.refresh_stage = None;
                 self.show_toast(error, ToastTone::Error, cx);
             }
             JobEvent::Saved(message) => {
@@ -1527,8 +1658,12 @@ impl AppShell {
                 self.pending_ledger_wake = Some(at);
             }
             JobEvent::Initialized => {
+                // 默认档位不说出来，就等于用户「选过」了。这里不写死
+                // 目标仓位数字：档位曲线会随版本变，文案跟着数字走只会
+                // 在某次改配置后开始撒谎。
                 self.show_toast(
-                    "已创建默认配置，可以直接开始记录".to_owned(),
+                    "已按默认参数创建配置：风险档位「平衡」。这是默认值，不是你选的——去设置页确认。"
+                        .to_owned(),
                     ToastTone::Success,
                     cx,
                 );
@@ -1676,36 +1811,53 @@ impl AppShell {
         // F2：买入先取出表单参数做冷静期判定（触发则转入护栏层而不是直接
         // 落库）；其余表单解析成 Request。先取 owned 值再动 self，避免借用
         // 冲突。
-        let buy_params: Option<Result<(String, String, String, f64), String>> = match dialog {
+        struct BuyParsed {
+            code: String,
+            shares_text: String,
+            price_text: String,
+            amount: f64,
+            date_text: String,
+            on: Option<chrono::NaiveDate>,
+        }
+
+        let buy_params: Option<Result<BuyParsed, String>> = match dialog {
             Dialog::Trade(form) if form.side == TradeSide::Buy => {
                 let code = form.code.read(cx).value().trim().to_owned();
+                let amount_text = form.amount.read(cx).value().trim().to_owned();
                 let shares_text = form.shares.read(cx).value().trim().to_owned();
                 let price_text = form.price.read(cx).value().trim().to_owned();
-                let shares = parse_number(&shares_text);
-                let price = parse_number(&price_text);
-                Some(match (code.is_empty(), shares, price) {
-                    (true, _, _) => Err("请填写资产代码".to_owned()),
-                    (_, None, _) => Err("份额必须是数字".to_owned()),
-                    (_, _, None) => Err("价格必须是数字".to_owned()),
-                    _ => Ok((
+                let date_text = form.date.read(cx).value().trim().to_owned();
+                Some((|| {
+                    if code.is_empty() {
+                        return Err("请填写资产代码".to_owned());
+                    }
+                    let inputs = resolve_trade_inputs(&amount_text, &shares_text, &price_text)?;
+                    let on = resolve_trade_date(&date_text)?;
+                    Ok(BuyParsed {
                         code,
-                        shares_text,
-                        price_text,
-                        shares.unwrap_or(0.0) * price.unwrap_or(0.0),
-                    )),
-                })
+                        // 回填 / 冷静期层都按推导后的值走：用户只填了金额
+                        // 与净值时，份额在这里补上，而不是留一个空串。
+                        shares_text: format!("{:.2}", inputs.shares),
+                        price_text: format!("{:.4}", inputs.price),
+                        amount: inputs.shares * inputs.price,
+                        date_text,
+                        on,
+                    })
+                })())
             }
             _ => None,
         };
 
         if let Some(parsed) = buy_params {
             match parsed {
-                Ok((code, shares_text, price_text, amount)) => {
+                Ok(parsed) => {
                     self.open_cooldown_if_triggered(
-                        code,
-                        shares_text,
-                        price_text,
-                        amount,
+                        parsed.code,
+                        parsed.shares_text,
+                        parsed.price_text,
+                        parsed.amount,
+                        parsed.date_text,
+                        parsed.on,
                         window,
                         cx,
                     );
@@ -1720,18 +1872,23 @@ impl AppShell {
             // 走到这里只剩卖出：买入在上面已经拦截。
             Dialog::Trade(form) => {
                 let code = form.code.read(cx).value().trim().to_owned();
-                let shares = parse_number(&form.shares.read(cx).value());
-                let price = parse_number(&form.price.read(cx).value());
-                match (code.is_empty(), shares, price) {
-                    (true, _, _) => Err("请填写资产代码".to_owned()),
-                    (_, None, _) => Err("份额必须是数字".to_owned()),
-                    (_, _, None) => Err("价格必须是数字".to_owned()),
-                    _ => Ok(Request::Sell {
+                let amount_text = form.amount.read(cx).value().trim().to_owned();
+                let shares_text = form.shares.read(cx).value().trim().to_owned();
+                let price_text = form.price.read(cx).value().trim().to_owned();
+                let date_text = form.date.read(cx).value().trim().to_owned();
+                (|| {
+                    if code.is_empty() {
+                        return Err("请填写资产代码".to_owned());
+                    }
+                    let inputs = resolve_trade_inputs(&amount_text, &shares_text, &price_text)?;
+                    let on = resolve_trade_date(&date_text)?;
+                    Ok(Request::Sell {
                         code,
-                        shares: shares.unwrap_or(0.0),
-                        price: price.unwrap_or(0.0),
-                    }),
-                }
+                        shares: inputs.shares,
+                        price: inputs.price,
+                        on,
+                    })
+                })()
             }
             Dialog::Guardrail(form) => {
                 let reason = form.reason.read(cx).value().trim().to_owned();
@@ -1743,6 +1900,7 @@ impl AppShell {
                         shares: form.shares,
                         price: form.price,
                         note: form.verdict.build_note(&reason),
+                        on: form.on,
                     })
                 }
             }
@@ -1841,13 +1999,15 @@ impl AppShell {
         shares_text: String,
         price_text: String,
         amount: f64,
+        date_text: String,
+        on: Option<chrono::NaiveDate>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let shares = parse_number(&shares_text).unwrap_or(0.0);
         let price = parse_number(&price_text).unwrap_or(0.0);
         let Some(data) = self.data.as_ref() else {
-            self.send_buy(&code, shares, price, None, cx);
+            self.send_buy(&code, shares, price, None, on, cx);
             return;
         };
         let verdict = crate::app::evaluate_buy_guardrail(
@@ -1859,7 +2019,7 @@ impl AppShell {
             data.guardrail_hot.clone(),
         );
         if !verdict.triggered() {
-            self.send_buy(&code, shares, price, None, cx);
+            self.send_buy(&code, shares, price, None, on, cx);
             return;
         }
         // 护栏命中本身就是「计划外行为」信号：管家不阻断，但要记得发生过。
@@ -1876,6 +2036,8 @@ impl AppShell {
                 shares_text,
                 price_text,
                 amount,
+                date_text,
+                on,
                 verdict,
                 reason,
                 error: None,
@@ -1891,6 +2053,7 @@ impl AppShell {
         shares: f64,
         price: f64,
         note: Option<String>,
+        on: Option<chrono::NaiveDate>,
         cx: &mut Context<Self>,
     ) {
         if let Err(error) = self.jobs.send(Request::Buy {
@@ -1898,6 +2061,7 @@ impl AppShell {
             shares,
             price,
             note,
+            on,
         }) {
             self.form_error(error, cx);
         }
@@ -1909,15 +2073,27 @@ impl AppShell {
         let Some(Dialog::Guardrail(form)) = self.dialog.as_ref() else {
             return;
         };
-        let (code, shares_text, price_text) = (
+        let (code, shares_text, price_text, date_text) = (
             form.code.clone(),
             form.shares_text.clone(),
             form.price_text.clone(),
+            form.date_text.clone(),
         );
+        // 金额按份额 × 净值回填：回填后三个数在容差内自洽，再提交不会
+        // 因为「只填了两个」被判错。
+        let amount_text = match (parse_number(&shares_text), parse_number(&price_text)) {
+            (Some(shares), Some(price)) => format!("{:.2}", shares * price),
+            _ => String::new(),
+        };
         let code_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("资产代码，例如 007605")
                 .default_value(code)
+        });
+        let amount = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("例如 5000")
+                .default_value(amount_text)
         });
         let shares = cx.new(|cx| {
             InputState::new(window, cx)
@@ -1929,12 +2105,19 @@ impl AppShell {
                 .placeholder("例如 1.2018")
                 .default_value(price_text)
         });
+        let date = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("YYYY-MM-DD")
+                .default_value(date_text)
+        });
         self.open_dialog(
             Dialog::Trade(TradeForm {
                 side: TradeSide::Buy,
                 code: code_input,
+                amount,
                 shares,
                 price,
+                date,
                 error: None,
             }),
             cx,
@@ -1948,6 +2131,92 @@ fn parse_number(raw: &str) -> Option<f64> {
         return None;
     }
     cleaned.parse::<f64>().ok()
+}
+
+/// 交易三元组的最终取值：份额与净值是账本需要的，金额只用于核对。
+#[derive(Debug)]
+struct TradeInputs {
+    shares: f64,
+    price: f64,
+}
+
+/// 从「金额 / 份额 / 净值」三个输入框推出一笔交易。
+///
+/// 场外基金的真实流程决定了这三者不可能同时齐全：申购时只知道金额，
+/// T+1 才知道确认份额与当日净值。所以任填两个就算得出第三个——
+/// 这也是用户手上真实拥有的信息量。
+///
+/// 三个都填时不静默取一个：份额 × 净值与金额的偏差超过 1% 通常是哪里
+/// 打错了，这时候停下来问一句，比记一笔错账好。
+fn resolve_trade_inputs(
+    amount_text: &str,
+    shares_text: &str,
+    price_text: &str,
+) -> Result<TradeInputs, String> {
+    let amount_raw = amount_text.trim();
+    let shares_raw = shares_text.trim();
+    let price_raw = price_text.trim();
+
+    let parse_field = |raw: &str, label: &str| -> Result<Option<f64>, String> {
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        match parse_number(raw) {
+            Some(value) if value > 0.0 => Ok(Some(value)),
+            _ => Err(format!("{label}必须是大于 0 的数字")),
+        }
+    };
+
+    let amount = parse_field(amount_raw, "金额")?;
+    let shares = parse_field(shares_raw, "份额")?;
+    let price = parse_field(price_raw, "净值")?;
+
+    match (amount, shares, price) {
+        (Some(amount), Some(shares), Some(price)) => {
+            let computed = shares * price;
+            // 份额保留两位小数，金额按分计，正常偏差在千分之一量级；
+            // 1% 之外只可能是字段填串了（例如把金额填进了份额）。
+            if (computed - amount).abs() / amount > 0.01 {
+                return Err(format!(
+                    "三个数对不上：{shares:.2} 份 × {price:.4} = ¥{computed:.2}，与金额 ¥{amount:.2} 差得太多，请检查"
+                ));
+            }
+            Ok(TradeInputs { shares, price })
+        }
+        (Some(amount), Some(shares), None) => Ok(TradeInputs {
+            shares,
+            price: amount / shares,
+        }),
+        (Some(amount), None, Some(price)) => Ok(TradeInputs {
+            shares: amount / price,
+            price,
+        }),
+        (None, Some(shares), Some(price)) => Ok(TradeInputs { shares, price }),
+        (None, None, _) => Err("请填写金额，或同时填份额与净值".to_owned()),
+        (Some(_), None, None) => {
+            Err("只填金额不够：还需要净值（按金额算份额）或份额（按金额算净值）".to_owned())
+        }
+        (None, Some(_), None) => {
+            Err("只填份额不够：还需要金额（按金额算净值）或净值（直接记录）".to_owned())
+        }
+    }
+}
+
+/// 交易日期：默认今天，允许补录过去的日期，未来日期不接受。
+fn resolve_trade_date(raw: &str) -> Result<Option<chrono::NaiveDate>, String> {
+    let text = raw.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let day = chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d")
+        .map_err(|_| format!("交易日期格式应为 YYYY-MM-DD：{text}"))?;
+    let today = chrono::Local::now().date_naive();
+    if day > today {
+        return Err(format!(
+            "交易日期 {day} 晚于今天 {today}：不能记录尚未发生的交易"
+        ));
+    }
+    Ok(Some(day))
 }
 
 thread_local! {
@@ -2871,6 +3140,7 @@ fn open_butler_window_view(
             ..Default::default()
         }),
         window_bounds: Some(WindowBounds::centered(size(px(760.), px(640.)), cx)),
+        window_min_size: Some(size(px(600.), px(480.))),
         focus: true,
         show: true,
         ..Default::default()
@@ -3988,6 +4258,9 @@ fn open_main_window(cx: &mut App, page: Option<Page>, about: bool) -> Result<()>
             ..Default::default()
         }),
         window_bounds: Some(WindowBounds::centered(size(px(1180.), px(720.)), cx)),
+        // 页面按 1180 宽排版，六列表格与四连指标卡都没有断点：再窄就会
+        // 挤成两行数字。给一个下限，比让用户在缩小后看到错版更诚实。
+        window_min_size: Some(size(px(960.), px(600.))),
         focus: true,
         show: true,
         ..Default::default()
@@ -4026,14 +4299,21 @@ fn open_main_window(cx: &mut App, page: Option<Page>, about: bool) -> Result<()>
 
 impl AppShell {
     fn header(&self, cx: &mut Context<Self>) -> Div {
-        let freshness = self
-            .data
-            .as_ref()
-            .map(|data| data.freshness.summary())
-            .unwrap_or_else(|| "正在读取本地数据".to_owned());
+        // 刷新期间报进度（「正在更新价格 3/6」），平时报数据新鲜度。
+        // 两者占同一行位置：用户关心的是「现在这份数据有多新」。
+        let freshness = match &self.refresh_stage {
+            Some(stage) if self.refreshing => stage.clone(),
+            _ => self
+                .data
+                .as_ref()
+                .map(|data| data.freshness.summary())
+                .unwrap_or_else(|| "正在读取本地数据".to_owned()),
+        };
         let status_color = if self.loading {
             TEXT_TERTIARY
-        } else if self.load_error.is_some() {
+        } else if self.refreshing {
+            ACCENT
+        } else if self.load_error.is_some() || !self.refresh_failures.is_empty() {
             DANGER
         } else {
             SUCCESS
@@ -4122,6 +4402,83 @@ impl AppShell {
                         }
                     })),
             )
+    }
+
+    /// 上一次刷新有标的没取到价时，在页面顶部留一条带明细的提示。
+    ///
+    /// 数据源本来就不稳定，失败会反复发生：一闪而过的 toast 说不出「是哪
+    /// 三只、为什么」，用户下次看到估值没变也查不出原因。这条提示只在
+    /// 有失败时出现，看完可以关掉，关掉后不再打扰。
+    fn refresh_failure_banner(&self, cx: &mut Context<Self>) -> Option<Div> {
+        if self.refresh_failures.is_empty() {
+            return None;
+        }
+        const SHOWN: usize = 5;
+        let mut rows: Vec<Div> = self
+            .refresh_failures
+            .iter()
+            .take(SHOWN)
+            .map(|failure| {
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(WARNING))
+                    .child(format!(
+                        "{} {} · {}",
+                        failure.code, failure.name, failure.reason
+                    ))
+            })
+            .collect();
+        if self.refresh_failures.len() > SHOWN {
+            rows.push(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(TEXT_TERTIARY))
+                    .child(format!(
+                        "还有 {} 只未列出",
+                        self.refresh_failures.len() - SHOWN
+                    )),
+            );
+        }
+
+        Some(
+            div()
+                .flex_none()
+                .v_flex()
+                .gap(px(6.))
+                .px(px(20.))
+                .py(px(10.))
+                .bg(rgb(WARNING_SOFT))
+                .border_b_1()
+                .border_color(rgb(WARNING).opacity(0.25))
+                .child(
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(WARNING))
+                                .child(format!(
+                                    "{} 只标的没取到最新价，估值沿用上一次的价格",
+                                    self.refresh_failures.len()
+                                )),
+                        )
+                        .child(
+                            Button::new("dismiss-refresh-failures")
+                                .compact()
+                                .outline()
+                                .label("知道了")
+                                .on_click(cx.listener(|shell, _, _, cx| {
+                                    shell.refresh_failures.clear();
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .children(rows),
+        )
     }
 
     fn rail(&self, cx: &mut Context<Self>) -> Div {
@@ -4423,8 +4780,16 @@ impl AppShell {
                 .placeholder("资产代码，例如 007605")
                 .default_value(code.clone())
         });
+        let amount = cx.new(|cx| InputState::new(window, cx).placeholder("例如 5000"));
         let shares = cx.new(|cx| InputState::new(window, cx).placeholder("例如 1669.62"));
         let price = cx.new(|cx| InputState::new(window, cx).placeholder("例如 1.2018"));
+        // 日期预填今天：绝大多数录入是当天的，要补录才改。
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let date = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("YYYY-MM-DD")
+                .default_value(today)
+        });
         if side == TradeSide::Buy {
             // 只记「打开了买入」，不记填了什么：管家关心的是冲动次数，
             // 不是用户输入的草稿内容。
@@ -4437,8 +4802,10 @@ impl AppShell {
             Dialog::Trade(TradeForm {
                 side,
                 code: code_input,
+                amount,
                 shares,
                 price,
+                date,
                 error: None,
             }),
             cx,
@@ -4615,6 +4982,14 @@ fn dialog_shell(
 }
 
 fn trade_dialog(form: &TradeForm, _window: &mut Window, cx: &mut Context<AppShell>) -> Div {
+    // 三行字段的表达方式来自真实录入场景：申购时手上只有金额，T+1 才拿到
+    // 确认份额与当日净值。把三者都做成输入口，用户填手上有的那两个即可。
+    let hint = div()
+        .text_size(px(11.5))
+        .line_height(px(17.))
+        .text_color(rgb(TEXT_TERTIARY))
+        .child("金额、份额、净值任填两个，第三个自动算。")
+        .child(div().child("日期填成交当天；T+1 才拿到确认份额时，把日期改回实际成交日。"));
     dialog_shell(
         form.side.label(),
         "现金与持仓将同步更新",
@@ -4626,10 +5001,25 @@ fn trade_dialog(form: &TradeForm, _window: &mut Window, cx: &mut Context<AppShel
                 .child(
                     div()
                         .flex_1()
+                        .child(field("金额（元）", Input::new(&form.amount))),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .child(field("交易日期", Input::new(&form.date))),
+                )
+                .into_any_element(),
+            div()
+                .h_flex()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .flex_1()
                         .child(field("份额", Input::new(&form.shares))),
                 )
-                .child(div().flex_1().child(field("价格", Input::new(&form.price))))
+                .child(div().flex_1().child(field("净值", Input::new(&form.price))))
                 .into_any_element(),
+            hint.into_any_element(),
         ],
         form.error.clone(),
     )
@@ -5084,6 +5474,7 @@ impl Render for AppShell {
             .bg(rgb(BG))
             .text_color(rgb(TEXT))
             .child(header)
+            .children(self.refresh_failure_banner(cx))
             .child(
                 div().h_flex().flex_1().min_h(px(0.)).child(rail).child(
                     div()
@@ -5121,6 +5512,87 @@ impl Render for AppShell {
             .children(self.toast_layer(cx))
             .children(self.dialog_layer(window, cx))
             .children(self.about_layer(cx))
+    }
+}
+
+#[cfg(test)]
+mod trade_input_tests {
+    // 显式导入，不用 `use super::*`：gpui_kit 里的属性宏 `test` 会盖住
+    // 内建的 `#[test]`（`chart.rs` 踩过同一个坑）。
+    use super::{resolve_trade_date, resolve_trade_inputs};
+
+    #[test]
+    fn 金额与净值推出份额() {
+        let inputs = resolve_trade_inputs("5000", "", "1.2018").expect("可推导");
+        assert!(
+            (inputs.shares * inputs.price - 5000.0).abs() < 0.01,
+            "份额 × 净值应还原金额，实际 {}",
+            inputs.shares * inputs.price
+        );
+    }
+
+    #[test]
+    fn 金额与份额推出净值() {
+        let inputs = resolve_trade_inputs("5000", "4160.43", "").expect("可推导");
+        assert!(
+            (inputs.shares * inputs.price - 5000.0).abs() < 0.01,
+            "净值应由金额除以份额得到"
+        );
+    }
+
+    #[test]
+    fn 份额与净值直接用() {
+        let inputs = resolve_trade_inputs("", "100", "1.5").expect("可推导");
+        assert_eq!(inputs.shares, 100.0);
+        assert_eq!(inputs.price, 1.5);
+    }
+
+    #[test]
+    fn 三个都填且自洽时通过() {
+        // 4158.32 × 1.2018 = 4997.5，与 5000 差 0.05%，属于份额取整的正常范围。
+        assert!(resolve_trade_inputs("5000", "4158.32", "1.2018").is_ok());
+    }
+
+    #[test]
+    fn 三个都填但差太多时报错() {
+        let error = resolve_trade_inputs("5000", "4158.32", "2.0").expect_err("应对不上");
+        assert!(error.contains("对不上"), "{error}");
+    }
+
+    #[test]
+    fn 只填一个数不足以推导() {
+        assert!(resolve_trade_inputs("5000", "", "").is_err());
+        assert!(resolve_trade_inputs("", "100", "").is_err());
+        assert!(resolve_trade_inputs("", "", "").is_err());
+    }
+
+    #[test]
+    fn 零或负数被拒绝() {
+        assert!(resolve_trade_inputs("-1", "100", "1.0").is_err());
+        assert!(resolve_trade_inputs("100", "0", "1.0").is_err());
+    }
+
+    #[test]
+    fn 交易日期接受过去与今天() {
+        let today = chrono::Local::now().date_naive();
+        assert!(resolve_trade_date("").expect("空按今天").is_none());
+        assert_eq!(
+            resolve_trade_date(&today.to_string()).expect("今天"),
+            Some(today)
+        );
+        let past = today - chrono::Duration::days(30);
+        assert_eq!(
+            resolve_trade_date(&past.to_string()).expect("过去"),
+            Some(past)
+        );
+    }
+
+    #[test]
+    fn 交易日期拒绝未来与乱写() {
+        let tomorrow = chrono::Local::now().date_naive() + chrono::Duration::days(1);
+        assert!(resolve_trade_date(&tomorrow.to_string()).is_err());
+        assert!(resolve_trade_date("2026/11/20").is_err());
+        assert!(resolve_trade_date("昨天").is_err());
     }
 }
 

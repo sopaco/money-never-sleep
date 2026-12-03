@@ -395,14 +395,38 @@ pub async fn fetch_price(code: &str, category: &str) -> Result<Option<f64>> {
     }
 }
 
-/// 批量更新所有持仓的价格
-pub async fn update_all_prices(positions: &[Position]) -> Result<Vec<PriceUpdate>> {
-    let mut updates = Vec::new();
+/// 一只标的没取到价格的原因。留在结果里而不是只打一行 stderr：
+/// GUI 从 Finder 启动时没有终端，「失败」必须能被界面展示出来。
+#[derive(Debug, Clone)]
+pub struct PriceFailure {
+    pub code: String,
+    pub name: String,
+    pub reason: String,
+}
 
-    for pos in positions {
+/// 批量刷价的结果。
+#[derive(Debug, Default)]
+pub struct PriceBatch {
+    pub updates: Vec<PriceUpdate>,
+    pub failures: Vec<PriceFailure>,
+}
+
+/// 批量更新所有持仓的价格。
+///
+/// `on_progress` 每只取完回调一次（已完成数, 总数, 当前标的）。串行抓取六
+/// 只标的要几十秒，没有进度时界面只能显示「正在更新…」，用户分不清卡住
+/// 还是在跑。
+pub async fn update_all_prices(
+    positions: &[Position],
+    mut on_progress: impl FnMut(usize, usize, &Position),
+) -> PriceBatch {
+    let mut batch = PriceBatch::default();
+    let total = positions.len();
+
+    for (index, pos) in positions.iter().enumerate() {
         match fetch_price(&pos.asset_code, &pos.category).await {
             Ok(Some(new_price)) => {
-                updates.push(PriceUpdate {
+                batch.updates.push(PriceUpdate {
                     asset_code: pos.asset_code.clone(),
                     asset_name: pos.asset_name.clone(),
                     old_price: pos.current_price,
@@ -417,21 +441,34 @@ pub async fn update_all_prices(positions: &[Position]) -> Result<Vec<PriceUpdate
                 });
             }
             Ok(None) => {
+                let reason = "接口没有返回可用价格".to_owned();
                 eprintln!(
                     "⚠ 无法获取 {} ({}) 的价格数据，已跳过",
                     pos.asset_code, pos.asset_name
                 );
+                batch.failures.push(PriceFailure {
+                    code: pos.asset_code.clone(),
+                    name: pos.asset_name.clone(),
+                    reason,
+                });
             }
             Err(e) => {
+                let reason = format!("{e:#}");
                 eprintln!(
                     "⚠ 获取 {} ({}) 价格失败: {}，已跳过",
                     pos.asset_code, pos.asset_name, e
                 );
+                batch.failures.push(PriceFailure {
+                    code: pos.asset_code.clone(),
+                    name: pos.asset_name.clone(),
+                    reason,
+                });
             }
         }
+        on_progress(index + 1, total, pos);
     }
 
-    Ok(updates)
+    batch
 }
 
 /// 获取单个股票的完整报价信息（用于市场分析）

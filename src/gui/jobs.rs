@@ -56,11 +56,14 @@ pub enum Request {
         /// 冷静期理由（含结构化前缀，见 `BuyGuardrail::build_note`）。
         /// 未触发护栏时为 None。
         note: Option<String>,
+        /// 交易实际发生日；None 表示今天。
+        on: Option<chrono::NaiveDate>,
     },
     Sell {
         code: String,
         shares: f64,
         price: f64,
+        on: Option<chrono::NaiveDate>,
     },
     /// Produce the brief that opens a review. `refresh` maps to
     /// `mns today`, otherwise `mns report` reuses the latest snapshot.
@@ -89,6 +92,8 @@ pub enum Event {
     /// 首次启动补写了默认配置（仅一次）。
     Initialized,
     Refreshed(Result<RefreshOutcome, String>),
+    /// 刷新进行中的阶段文案（「正在更新价格 3/6」）。
+    RefreshProgress(String),
     /// A write succeeded; the string is user-facing confirmation copy.
     Saved(String),
     /// 一次记账成功并已写入行为日志。带毫秒时间戳，作为该事件的去重 id。
@@ -155,8 +160,12 @@ impl Jobs {
                             }
                         }
                         Request::Refresh => {
+                            let progress = event_tx.clone();
                             let result = runtime
-                                .block_on(app::refresh_all())
+                                .block_on(app::refresh_all_with(move |stage| {
+                                    let _ =
+                                        progress.send(Event::RefreshProgress(stage.label()));
+                                }))
                                 .map_err(|error| format!("{error:#}"));
                             let _ = event_tx.send(Event::Refreshed(result));
                             let _ = event_tx.send(Event::Loaded(load()));
@@ -169,8 +178,12 @@ impl Jobs {
                             // 也不在每次启动时重复一次无意义的网络请求。
                             let updated = app::has_snapshot_today().unwrap_or(true);
                             if passed && !updated {
+                                let progress = event_tx.clone();
                                 let result = runtime
-                                    .block_on(app::refresh_all())
+                                    .block_on(app::refresh_all_with(move |stage| {
+                                        let _ =
+                                            progress.send(Event::RefreshProgress(stage.label()));
+                                    }))
                                     .map_err(|error| format!("{error:#}"));
                                 let _ = event_tx.send(Event::Refreshed(result));
                                 let _ = event_tx.send(Event::Loaded(load()));
@@ -308,8 +321,9 @@ impl Jobs {
                             shares,
                             price,
                             note,
+                            on,
                         } => {
-                            let result = app::buy(&code, shares, price, note.as_deref());
+                            let result = app::buy(&code, shares, price, note.as_deref(), on);
                             let ledger = result
                                 .is_ok()
                                 .then(|| {
@@ -335,8 +349,9 @@ impl Jobs {
                             code,
                             shares,
                             price,
+                            on,
                         } => {
-                            let result = app::sell(&code, shares, price);
+                            let result = app::sell(&code, shares, price, on);
                             let ledger = result
                                 .is_ok()
                                 .then(|| {

@@ -115,6 +115,7 @@ cargo build --release --features agent --bin mns-butlerd
 ```bash
 mns init [--force]    # 初始化，--force 跳过确认
 mns cash deposit 10000  # 外部入金（XIRR 口径）；cash set 只用于纠错
+mns buy 018966 1000 1.234 --date 2026-11-28  # 补录：--date 是成交日，不是录入日
 mns portfolio         # 查看持仓
 mns today             # 刷价 + 生成报告（决策日默认周五）
 mns plan --monthly 3000  # 月投分配（plan 依赖本地恐贪快照）

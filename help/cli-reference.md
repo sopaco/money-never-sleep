@@ -9,6 +9,7 @@
 | `mns remove` | 移除标的 | `mns remove 018966` |
 | `mns buy` | 登记已成交的买入 | `mns buy 018966 1000 1.234` |
 | `mns sell` | 登记已成交的卖出 | `mns sell 018966 500 1.456` |
+| `--date` | 交易实际发生日（可加在 buy / sell 后） | `mns buy 018966 1000 1.234 --date 2026-11-28` |
 | `mns cash deposit` | 外部入金（XIRR 口径） | `mns cash deposit 10000` |
 | `mns cash withdraw` | 外部出金 | `mns cash withdraw 2000` |
 | `mns cash set` | 纠错用，不应记入金 | `mns cash set 5000` |
@@ -46,6 +47,7 @@
 mns cash deposit 10000        # 外部入金，按 XIRR 口径记账
 mns buy 018966 1000 1.234     # 登记一笔已成交的买入
 mns sell 018966 500 1.456     # 登记一笔已成交的卖出
+mns buy 018966 1000 1.234 --date 2026-11-28   # 补录：写真实成交日
 mns cash withdraw 2000        # 外部出金
 ```
 

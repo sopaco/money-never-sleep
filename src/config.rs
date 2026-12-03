@@ -465,6 +465,13 @@ pub struct ProfileConfig {
     /// 内部参数：目标权重向满仓收缩的权重，0 = 不改动原曲线
     #[serde(default)]
     pub core_blend: f64,
+    /// 用户是否亲自确认过档位。
+    ///
+    /// 首启动会静默套一个默认档位（balanced，中性 84%），这是为了让首屏
+    /// 有数可看，不代表用户选过。界面据此提示「去确认一下」，而不是把
+    /// 默认值当成用户的决定。老配置缺这个字段 → false，同样是提示态。
+    #[serde(default)]
+    pub confirmed: bool,
 }
 
 impl ProfileConfig {
@@ -478,6 +485,7 @@ impl Default for ProfileConfig {
         Self {
             name: Self::default_name(),
             core_blend: 0.0,
+            confirmed: false,
         }
     }
 }
@@ -1055,6 +1063,9 @@ impl AppConfig {
         self.profile = ProfileConfig {
             name: profile.id().to_string(),
             core_blend: profile.core_blend(),
+            // 调用方决定「是否用户确认过」：`mns init` 与设置页算确认，
+            // GUI 首启动静默补默认配置不算。默认保守，宁可多问一次。
+            confirmed: false,
         };
     }
 
@@ -1265,6 +1276,8 @@ impl AppConfig {
                     })?;
                     self.apply_profile(p);
                 }
+                // 命令行显式指定档位同样算「用户确认过」。
+                self.profile.confirmed = true;
             }
             "profile.core_blend" => {
                 self.profile.core_blend = value.parse()?;

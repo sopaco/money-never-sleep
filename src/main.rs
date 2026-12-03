@@ -39,12 +39,14 @@ async fn main() -> Result<()> {
             code,
             shares,
             price,
-        } => cmd_buy(&code, shares, price)?,
+            date,
+        } => cmd_buy(&code, shares, price, date)?,
         Commands::Sell {
             code,
             shares,
             price,
-        } => cmd_sell(&code, shares, price)?,
+            date,
+        } => cmd_sell(&code, shares, price, date)?,
         Commands::Price { code, price } => cmd_price(&code, price)?,
         Commands::Remove { code } => cmd_remove(&code)?,
         Commands::Sentiment => cmd_sentiment().await?,
@@ -681,30 +683,51 @@ fn cmd_add(code: &str, name: &str, category: &str) -> Result<()> {
     Ok(())
 }
 
-fn cmd_buy(code: &str, shares: f64, price: f64) -> Result<()> {
+fn cmd_buy(code: &str, shares: f64, price: f64, date: Option<String>) -> Result<()> {
     let db = db::Database::open()?;
     let amount = shares * price;
+    let on = parse_trade_date(date.as_deref())?;
     // CLI 无冷静期理由输入：传 None，note 列留空。护栏只在 GUI 呈现，
     // CLI 行为保持不变。
-    db.buy_position(code, shares, price, None)?;
+    db.buy_position(code, shares, price, None, on)?;
     println!(
-        "✓ 买入 {} {:.2} 份 @ ¥{:.2}，合计 ¥{:.2}",
-        code, shares, price, amount
+        "✓ 买入 {} {:.2} 份 @ ¥{:.2}，合计 ¥{:.2}（交易日期 {}）",
+        code,
+        shares,
+        price,
+        amount,
+        on.unwrap_or_else(|| chrono::Local::now().date_naive())
     );
     app::publish_butler_ledger("buy");
     Ok(())
 }
 
-fn cmd_sell(code: &str, shares: f64, price: f64) -> Result<()> {
+fn cmd_sell(code: &str, shares: f64, price: f64, date: Option<String>) -> Result<()> {
     let db = db::Database::open()?;
     let amount = shares * price;
-    db.sell_position(code, shares, price)?;
+    let on = parse_trade_date(date.as_deref())?;
+    db.sell_position(code, shares, price, on)?;
     println!(
-        "✓ 卖出 {} {:.2} 份 @ ¥{:.2}，合计 ¥{:.2}",
-        code, shares, price, amount
+        "✓ 卖出 {} {:.2} 份 @ ¥{:.2}，合计 ¥{:.2}（交易日期 {}）",
+        code,
+        shares,
+        price,
+        amount,
+        on.unwrap_or_else(|| chrono::Local::now().date_naive())
     );
     app::publish_butler_ledger("sell");
     Ok(())
+}
+
+/// `--date 2026-11-28` → `NaiveDate`。只收 `YYYY-MM-DD`：场外基金按自然日
+/// 记账，猜 `11/28` 这类写法容易在跨年时错位。
+fn parse_trade_date(text: Option<&str>) -> Result<Option<chrono::NaiveDate>> {
+    let Some(text) = text.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let day = chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d")
+        .with_context(|| format!("交易日期格式应为 YYYY-MM-DD：{text}"))?;
+    Ok(Some(day))
 }
 
 fn cmd_price(code: &str, price: Option<f64>) -> Result<()> {
@@ -808,21 +831,30 @@ async fn cmd_today(decide: bool, quiet: bool) -> Result<()> {
         if !quiet {
             println!("正在更新 {} 个资产的价格...", positions.len());
         }
-        match quote::update_all_prices(&positions).await {
-            Ok(updates) => {
-                if updates.is_empty() {
-                    update_err = Some("未获取到任何资产的最新价格".to_string());
-                }
-                for u in &updates {
-                    if let Err(e) = db.update_price(&u.asset_code, u.new_price) {
-                        update_err = Some(format!("{} 写库失败: {}", u.asset_code, e));
-                    }
-                }
-                if !quiet {
-                    println!("✓ 已更新 {} 个资产价格", updates.len());
-                }
+        let batch = quote::update_all_prices(&positions, |done, total, pos| {
+            if !quiet {
+                println!("  [{done}/{total}] {}", pos.asset_name);
             }
-            Err(e) => update_err = Some(e.to_string()),
+        })
+        .await;
+        if batch.updates.is_empty() {
+            update_err = Some("未获取到任何资产的最新价格".to_string());
+        }
+        for u in &batch.updates {
+            if let Err(e) = db.update_price(&u.asset_code, u.new_price) {
+                update_err = Some(format!("{} 写库失败: {}", u.asset_code, e));
+            }
+        }
+        if !quiet {
+            println!("✓ 已更新 {} 个资产价格", batch.updates.len());
+            // 终端里失败一直留在屏幕上，用户往上翻就能看到是哪几只——
+            // 这比一句「已跳过」有用。
+            for failure in &batch.failures {
+                println!(
+                    "⚠ {} {} 未更新：{}",
+                    failure.code, failure.name, failure.reason
+                );
+            }
         }
     }
 
@@ -2098,10 +2130,13 @@ async fn cmd_update_prices() -> Result<()> {
 
     println!("正在更新 {} 个资产的价格...\n", positions.len());
 
-    let updates = quote::update_all_prices(&positions).await?;
+    let batch = quote::update_all_prices(&positions, |_, _, _| {}).await;
 
-    if updates.is_empty() {
+    if batch.updates.is_empty() {
         println!("未能更新任何资产价格");
+        for failure in &batch.failures {
+            println!("  {} {}：{}", failure.code, failure.name, failure.reason);
+        }
         return Ok(());
     }
 
@@ -2111,7 +2146,7 @@ async fn cmd_update_prices() -> Result<()> {
     );
     println!("{}", "-".repeat(66));
 
-    for update in &updates {
+    for update in &batch.updates {
         db.update_price(&update.asset_code, update.new_price)?;
 
         let old = update
@@ -2134,7 +2169,13 @@ async fn cmd_update_prices() -> Result<()> {
     }
 
     println!();
-    println!("✓ 已更新 {} 个资产价格", updates.len());
+    println!("✓ 已更新 {} 个资产价格", batch.updates.len());
+    for failure in &batch.failures {
+        println!(
+            "⚠ {} {} 未更新：{}",
+            failure.code, failure.name, failure.reason
+        );
+    }
 
     Ok(())
 }

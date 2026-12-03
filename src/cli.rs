@@ -66,6 +66,10 @@ pub enum Commands {
         shares: f64,
         /// 买入价格
         price: f64,
+        /// 交易实际发生日（YYYY-MM-DD）。场外基金 T+1 才出确认份额，
+        /// 补录时必须填真实日期，否则持有期与费用都按录入日算。
+        #[arg(long)]
+        date: Option<String>,
     },
 
     /// 记录卖出
@@ -76,6 +80,9 @@ pub enum Commands {
         shares: f64,
         /// 卖出价格
         price: f64,
+        /// 交易实际发生日（YYYY-MM-DD）
+        #[arg(long)]
+        date: Option<String>,
     },
 
     /// 查看/更新单个资产当前价（批量自动更新见 update-prices）

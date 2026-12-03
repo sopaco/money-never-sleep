@@ -9,7 +9,7 @@ use crate::gui::help_links;
 use crate::gui::theme::*;
 use crate::gui::{AppShell, Page};
 
-use super::{card_header_linked, notice, page_root};
+use super::{StartStep, StartTarget, card_header_linked, notice, page_root, start_steps};
 
 pub fn render(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElement {
     let mut root = page_root("page-plan");
@@ -28,79 +28,75 @@ pub fn render(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElement {
     };
 
     let Some(plan) = &data.plan else {
-        let monthly = data.config.monthly;
-        let profile = data.config.profile_label.clone();
+        // 清单与总览页同一份定义：这里只挑出挡住「生成计划」的两步。
+        // 危险在于「确认风险档位」曾经被硬编码成已完成——新用户看到的
+        // 是一排绿勾，而那个 84% 的目标仓位其实没人选过。
+        let steps = start_steps(data);
+        let profile_step = steps.iter().find(|s| s.target == StartTarget::Profile);
+        let monthly_step = steps.iter().find(|s| s.target == StartTarget::Monthly);
+        let profile_pending = profile_step.is_some_and(|s| !s.done);
+
+        let stage = card_pad()
+            .max_w(px(900.))
+            .relative()
+            .overflow_hidden()
+            .gap(px(18.))
+            // Same arc language as the hero: this card is a stage, not
+            // a document, so it gets light rather than an icon.
+            .child(
+                div()
+                    .absolute()
+                    .right(px(-150.))
+                    .top(px(-170.))
+                    .child(crate::gui::chart::gauge_aura(360., ACCENT, 0.22)),
+            )
+            .child(
+                div().v_flex().gap(px(6.)).child(
+                    div()
+                        .text_size(px(21.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("还缺一步"),
+                ),
+            )
+            .child(notice(
+                data.plan_blocked
+                    .clone()
+                    .unwrap_or_else(|| "缺少生成计划所需的数据。".to_owned()),
+                (WARNING, WARNING_SOFT),
+            ));
+
+        let mut checklist = div().h_flex().gap(px(12.)).items_stretch();
+        if let Some(step) = profile_step {
+            checklist = checklist.child(setup_step("01", step));
+        }
+        if let Some(step) = monthly_step {
+            checklist = checklist.child(setup_step("02", step));
+        }
+
         return root
             .child(
-                card_pad()
-                    .max_w(px(900.))
-                    .relative()
-                    .overflow_hidden()
-                    .gap(px(18.))
-                    // Same arc language as the hero: this card is a stage, not
-                    // a document, so it gets light rather than an icon.
-                    .child(
-                        div()
-                            .absolute()
-                            .right(px(-150.))
-                            .top(px(-170.))
-                            .child(crate::gui::chart::gauge_aura(360., ACCENT, 0.22)),
-                    )
-                    .child(
-                        div().v_flex().gap(px(6.)).child(
-                            div()
-                                .text_size(px(21.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child("还缺一步"),
-                        ),
-                    )
-                    .child(notice(
-                        data.plan_blocked
-                            .clone()
-                            .unwrap_or_else(|| "缺少生成计划所需的数据。".to_owned()),
-                        (WARNING, WARNING_SOFT),
-                    ))
-                    .child(
-                        div()
-                            .h_flex()
-                            .gap(px(12.))
-                            .items_stretch()
-                            .child(setup_step(
-                                "01",
-                                "确认风险档位",
-                                format!("当前：{profile}"),
-                                true,
-                            ))
-                            .child(setup_step(
-                                "02",
-                                "填写每月定投金额",
-                                if monthly > 0.0 {
-                                    format!("当前：{}", money(monthly))
+                stage.child(checklist).child(divider()).child(
+                    div()
+                        .h_flex()
+                        .gap(px(8.))
+                        .child(
+                            Button::new("plan-goto-settings")
+                                .primary()
+                                .label(if profile_pending {
+                                    "去确认档位"
                                 } else {
-                                    "当前：未设置，计划无法分配金额".to_owned()
-                                },
-                                monthly > 0.0,
-                            )),
-                    )
-                    .child(divider())
-                    .child(
-                        div()
-                            .h_flex()
-                            .gap(px(8.))
-                            .child(
-                                Button::new("plan-goto-settings")
-                                    .primary()
-                                    .label("去设置金额")
-                                    .on_click(cx.listener(|shell, _, _, cx| {
-                                        shell.navigate(Page::Settings, cx)
-                                    })),
-                            )
-                            .child(
-                                Button::new("plan-refresh")
-                                    .label("更新数据")
-                                    .on_click(cx.listener(|shell, _, _, cx| shell.refresh(cx))),
-                            ),
-                    ),
+                                    "去设置金额"
+                                })
+                                .on_click(cx.listener(|shell, _, _, cx| {
+                                    shell.navigate(Page::Settings, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("plan-refresh")
+                                .label("更新数据")
+                                .on_click(cx.listener(|shell, _, _, cx| shell.refresh(cx))),
+                        ),
+                ),
             )
             .into_any_element();
     };
@@ -385,9 +381,16 @@ fn rules_card(data: &Snapshot) -> Div {
 
 /// One row of the "finish setup" checklist: a numbered token, the promise, and
 /// the current value, so the page explains itself without a modal.
-fn setup_step(index: &'static str, title: &'static str, detail: String, done: bool) -> Div {
-    let (fg, bg, state) = if done {
-        (SUCCESS, SUCCESS_SOFT, "已完成")
+///
+/// 内容来自 `pages::start_steps`，与总览页同一份数据；这里只换排版。
+fn setup_step(index: &'static str, step: &StartStep) -> Div {
+    let (fg, bg, state) = if step.done {
+        let state = if step.target == StartTarget::Profile {
+            "已确认"
+        } else {
+            "已完成"
+        };
+        (SUCCESS, SUCCESS_SOFT, state)
     } else {
         (WARNING, WARNING_SOFT, "待填写")
     };
@@ -418,12 +421,12 @@ fn setup_step(index: &'static str, title: &'static str, detail: String, done: bo
             div()
                 .text_size(px(13.5))
                 .font_weight(FontWeight::MEDIUM)
-                .child(title),
+                .child(step.title),
         )
         .child(
             div()
                 .text_size(px(12.))
                 .text_color(rgb(TEXT_TERTIARY))
-                .child(detail),
+                .child(step.detail.clone()),
         )
 }

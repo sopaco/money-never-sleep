@@ -311,6 +311,8 @@ pub struct ProfileOption {
 pub struct ConfigView {
     pub profile_id: String,
     pub profile_label: String,
+    /// 用户是否亲手确认过档位。false = 当前是首启动静默套的默认值。
+    pub profile_confirmed: bool,
     pub profiles: Vec<ProfileOption>,
     pub monthly: f64,
     pub band_pp: f64,
@@ -418,6 +420,8 @@ pub fn ensure_initialized() -> Result<bool> {
         return Ok(false);
     }
     let mut config = AppConfig::default_config();
+    // 静默套 balanced 档只是为了首屏有数可看，不是用户的选择：
+    // `apply_profile` 把 `confirmed` 留成 false，界面会提示去确认。
     config.apply_profile(RiskProfile::Balanced);
     config.save()?;
     drop(Database::open()?);
@@ -679,6 +683,7 @@ fn snapshot_from_database(db: Database) -> Result<Snapshot> {
     let config_view = ConfigView {
         profile_id: config.profile.name.clone(),
         profile_label: config.profile_label().to_owned(),
+        profile_confirmed: config.profile.confirmed,
         profiles,
         monthly,
         band_pp: config.rebalance.band_pp,
@@ -912,9 +917,32 @@ pub struct PriceChange {
     pub source: String,
 }
 
+/// 刷新的阶段。GUI 用它把「正在更新…」换成一句能说明进度的话。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RefreshProgress {
+    Prices { done: usize, total: usize },
+    Sentiment,
+    Snapshot,
+}
+
+impl RefreshProgress {
+    pub fn label(&self) -> String {
+        match self {
+            Self::Prices { done, total } => format!("正在更新价格 {done}/{total}"),
+            Self::Sentiment => "正在获取情绪指数".to_owned(),
+            Self::Snapshot => "正在保存今日快照".to_owned(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct RefreshOutcome {
     pub prices: Vec<PriceChange>,
+    /// 逐只标的的失败明细。`price_error` 只说「整体没拿到」，这里说清
+    /// 哪几只没拿到、为什么——数据源不稳定时这是唯一能自查的线索。
+    pub price_failures: Vec<crate::quote::PriceFailure>,
+    /// 计划刷新的标的数，用于显示「4/6 成功」。
+    pub positions_total: usize,
     pub price_error: Option<String>,
     pub fgi_score: Option<f64>,
     pub fgi_error: Option<String>,
@@ -925,8 +953,12 @@ pub struct RefreshOutcome {
 impl RefreshOutcome {
     pub fn summary(&self) -> String {
         let mut parts = Vec::new();
-        if !self.prices.is_empty() {
-            parts.push(format!("更新 {} 个价格", self.prices.len()));
+        if !self.prices.is_empty() || !self.price_failures.is_empty() {
+            parts.push(format!(
+                "价格 {}/{}",
+                self.prices.len(),
+                self.positions_total.max(self.prices.len())
+            ));
         }
         if let Some(score) = self.fgi_score {
             parts.push(format!("情绪分数 {score:.0}"));
@@ -948,39 +980,51 @@ impl RefreshOutcome {
 /// Failures are reported per source instead of aborting: a price outage must
 /// not throw away a valid sentiment score, and vice versa.
 pub async fn refresh_all() -> Result<RefreshOutcome> {
+    refresh_all_with(|_| {}).await
+}
+
+/// 同 [`refresh_all`]，但把每一步的进度回报出来。
+///
+/// CLI 用不上（终端里等几秒没关系），GUI 靠它把状态栏的「正在更新…」换成
+/// 「正在更新价格 3/6」——串行抓六只标的最长要半分钟，没有阶段信息时
+/// 用户无法判断是卡住了还是在跑。
+pub async fn refresh_all_with(
+    mut on_progress: impl FnMut(RefreshProgress),
+) -> Result<RefreshOutcome> {
     let config = AppConfig::load()?;
     let db = Database::open()?;
     let mut outcome = RefreshOutcome::default();
 
     let positions = db.list_positions()?;
+    outcome.positions_total = positions.len();
     if positions.is_empty() {
         outcome.price_error = Some("还没有持仓，跳过价格更新".to_owned());
     } else {
-        match quote::update_all_prices(&positions).await {
-            Ok(updates) => {
-                if updates.is_empty() {
-                    outcome.price_error = Some("没有获取到任何最新价格".to_owned());
-                }
-                for update in updates {
-                    match db.update_price(&update.asset_code, update.new_price) {
-                        Ok(()) => outcome.prices.push(PriceChange {
-                            code: update.asset_code,
-                            name: update.asset_name,
-                            old_price: update.old_price,
-                            new_price: update.new_price,
-                            source: update.source,
-                        }),
-                        Err(error) => {
-                            outcome.price_error =
-                                Some(format!("{} 写入失败：{error}", update.asset_code));
-                        }
-                    }
+        let batch = quote::update_all_prices(&positions, |done, total, _| {
+            on_progress(RefreshProgress::Prices { done, total })
+        })
+        .await;
+        if batch.updates.is_empty() {
+            outcome.price_error = Some("没有获取到任何最新价格".to_owned());
+        }
+        outcome.price_failures = batch.failures;
+        for update in batch.updates {
+            match db.update_price(&update.asset_code, update.new_price) {
+                Ok(()) => outcome.prices.push(PriceChange {
+                    code: update.asset_code,
+                    name: update.asset_name,
+                    old_price: update.old_price,
+                    new_price: update.new_price,
+                    source: update.source,
+                }),
+                Err(error) => {
+                    outcome.price_error = Some(format!("{} 写入失败：{error}", update.asset_code));
                 }
             }
-            Err(error) => outcome.price_error = Some(error.to_string()),
         }
     }
 
+    on_progress(RefreshProgress::Sentiment);
     match sentiment::fetch_fear_greed_data(&config.api.fear_greed_url).await {
         Ok(data) => {
             let score = data.score as f64;
@@ -998,6 +1042,7 @@ pub async fn refresh_all() -> Result<RefreshOutcome> {
         Err(error) => outcome.fgi_error = Some(error.to_string()),
     }
 
+    on_progress(RefreshProgress::Snapshot);
     let positions = db.list_positions()?;
     let cash = db.get_cash_balance()?;
     let holdings: f64 = positions.iter().map(Position::market_value_or_cost).sum();
@@ -1023,6 +1068,8 @@ pub fn set_profile(id: &str) -> Result<()> {
         .with_context(|| format!("未知风险档位：{id}（可选 none/steady/balanced/aggressive）"))?;
     let mut config = AppConfig::load()?;
     config.apply_profile(profile);
+    // 用户亲手选的档位才算确认过。
+    config.profile.confirmed = true;
     config.save()
 }
 
@@ -1200,9 +1247,16 @@ pub fn add_asset(code: &str, name: &str, category: &str) -> Result<()> {
     db.add_position(code, name, category)
 }
 
-pub fn buy(code: &str, shares: f64, price: f64, note: Option<&str>) -> Result<()> {
+/// `on` 是交易实际发生日（补录过去的买卖时传入），`None` 表示今天。
+pub fn buy(
+    code: &str,
+    shares: f64,
+    price: f64,
+    note: Option<&str>,
+    on: Option<chrono::NaiveDate>,
+) -> Result<()> {
     let db = Database::open()?;
-    db.buy_position(code.trim(), shares, price, note)
+    db.buy_position(code.trim(), shares, price, note, on)
 }
 
 /// F2 买入冷静期判定（纯函数，不碰 IO，方便回归测试）。
@@ -1248,9 +1302,9 @@ pub fn evaluate_buy_guardrail(
     }
 }
 
-pub fn sell(code: &str, shares: f64, price: f64) -> Result<()> {
+pub fn sell(code: &str, shares: f64, price: f64, on: Option<chrono::NaiveDate>) -> Result<()> {
     let db = Database::open()?;
-    db.sell_position(code.trim(), shares, price)
+    db.sell_position(code.trim(), shares, price, on)
 }
 
 /// Whether the last stored snapshot is today's, used to avoid writing a second

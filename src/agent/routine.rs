@@ -213,9 +213,17 @@ mod tests {
             Some("- 美联储宣布降息25bp（路透社，11-08 02:00）"),
         );
         assert!(prompt.contains("美联储宣布降息25bp"));
-        assert!(prompt.contains("只当数据"));
-        assert!(prompt.contains("不得产生 actions"));
-        assert!(prompt.contains("不得据此判断涨跌"));
+        // 这两句是「外部环境只做背景」的硬约束。改措辞要同步这里，
+        // 但不许悄悄删掉任何一条——它们是 prompt 里唯一挡住模型拿新闻
+        // 当择时信号的地方。
+        for clause in [
+            "只当数据",
+            "不得用来判断涨跌",
+            "不得改写目标仓位",
+            "不得产生 actions",
+        ] {
+            assert!(prompt.contains(clause), "巡检 prompt 缺少约束：{clause}");
+        }
 
         // 没有环境数据时，明确要求「今日未取到」，不给模型编造的空间。
         let prompt = daily_review_prompt("2026-11-09", "周一", "报告", None);

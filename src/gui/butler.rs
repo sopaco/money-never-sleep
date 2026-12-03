@@ -77,6 +77,13 @@ pub(crate) struct ButlerView {
     /// 会话连接的发送端。`None` = 离线（守护进程没在跑或刚断开）。
     outbox: Option<tokio::sync::mpsc::UnboundedSender<Signal>>,
     online: bool,
+    /// 连接结论**已知**不可用：建立失败过，或建立之后断了。
+    ///
+    /// 单独一个字段，是因为「在线」之外其实有两种状态，一种是还没查过。
+    /// 窗口第一帧是 `open_window` 返回前同步画的，那一刻连接任务还没被 poll；
+    /// 若把「未知」按「离线」画，窗口一开就闪一条黄底警告条，下一帧再消失。
+    /// 所以离线横幅的判据是「查过且不可用」，不是 `!online`。
+    unlinked: bool,
     /// 「重试」进行中：横幅换成正在连接，按钮置灰防连点。
     retrying: bool,
     /// 快照里的等待态：一轮问答在守护进程里进行中。等待期间输入框禁用——
@@ -161,6 +168,7 @@ impl ButlerView {
             clear_armed: false,
             outbox: None,
             online: false,
+            unlinked: false,
             retrying: false,
             waiting: false,
             stream_buffer: String::new(),
@@ -395,11 +403,28 @@ impl ButlerView {
     /// 离线横幅，等用户点「重试」。
     fn start_link(&self, cx: &mut Context<Self>) {
         cx.spawn(async move |weak, async_cx| {
-            if let Ok((client, downlink)) = ipc::connect_duplex("mns-butlerd") {
-                let _ = weak.update(async_cx, |view, cx| view.link_up(client, downlink, cx));
+            match ipc::connect_duplex("mns-butlerd") {
+                Ok((client, downlink)) => {
+                    let _ = weak.update(async_cx, |view, cx| view.link_up(client, downlink, cx));
+                }
+                // 只有**查失败**才把结论写下来：横幅是「确实没连上」的断言，
+                // 不该充当首帧的默认外观。
+                Err(_) => {
+                    let _ = weak.update(async_cx, |view, cx| view.mark_unlinked(cx));
+                }
             }
         })
         .detach();
+    }
+
+    /// 连接确认不可用：这时候才有资格画离线横幅。已经在线的视图不受影响
+    /// （并发的重试结果晚于成功时不该把横幅翻出来）。
+    fn mark_unlinked(&mut self, cx: &mut Context<Self>) {
+        if self.online || self.unlinked {
+            return;
+        }
+        self.unlinked = true;
+        cx.notify();
     }
 
     /// 连接就绪：起上行写线程、记下发送端、挂上（回全量快照）并标记
@@ -425,10 +450,13 @@ impl ButlerView {
             });
         if writer.is_err() {
             // 写线程起不来就当没连上：丢弃连接保持离线，别造一个假在线。
+            // 这是「查过、确实不可用」，横幅该出来。
+            self.mark_unlinked(cx);
             return;
         }
         self.outbox = Some(outbox);
         self.online = true;
+        self.unlinked = false;
         self.retrying = false;
         // 挂载（butlerd 回全量快照）+ 打开即已读。
         let _ = self.send_signal(Signal::ChatAttach);
@@ -457,6 +485,7 @@ impl ButlerView {
             return;
         }
         self.online = false;
+        self.unlinked = true;
         self.outbox = None;
         self.waiting = false;
         self.stream_buffer.clear();
@@ -831,6 +860,7 @@ impl ButlerView {
         }
 
         div()
+            .debug_selector(|| "butler-empty".to_owned())
             .relative()
             .v_flex()
             .flex_1()
@@ -1015,7 +1045,11 @@ impl Render for ButlerView {
             .pt(px(14.))
             .pb(px(20.));
 
-        if self.session.messages.is_empty() {
+        // 空态是「管家还没说过话」的断言，不是「快照还没到」的占位。
+        // 首帧拿它顶会在开窗时闪一下问候语再被会话顶掉，所以真相未到就留白。
+        if self.snapshot_instance.is_none() {
+            // 空白：第一帧快照正常几十毫秒就到。
+        } else if self.session.messages.is_empty() {
             stream = stream.child(self.empty_state(cx));
         } else {
             let highlight = self.notice_focus.as_ref().and_then(|focus| focus.index);
@@ -1177,7 +1211,9 @@ impl Render for ButlerView {
                     ),
             )
             .children(self.notice_focus.is_some().then(|| self.notice_banner(cx)))
-            .children((!self.online).then(|| self.offline_banner(cx)))
+            // 判据是「查过且不可用」，不是 `!online`：首帧连接任务还没跑，
+            // 用 `!online` 会在开窗那一瞬间闪一条黄底警告条。
+            .children((!self.online && self.unlinked).then(|| self.offline_banner(cx)))
             .child(
                 div()
                     .id("butler-card")
@@ -1621,7 +1657,15 @@ mod tests {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         view.outbox = Some(tx);
         view.online = true;
+        // 与 `link_up` 一致：连上就把「不可用」的结论作废。
+        view.unlinked = false;
         rx
+    }
+
+    /// 喂一帧「会话为空」的快照：空态成立的前提（在线还不够，得知道真相）。
+    fn feed_empty_snapshot(view: &mut ButlerView, cx: &mut gpui_kit::Context<ButlerView>) {
+        let json = snapshot_json(&Session::default(), false, "", None);
+        view.handle_signal(Signal::ChatSnapshot { json }, cx);
     }
 
     /// 造一帧快照 JSON。实例号固定：单一测试里不存在「服务换人」。
@@ -1852,7 +1896,11 @@ mod tests {
     #[gpui_kit::test]
     fn 空态chip点击直接把问题递给守护进程(cx: &mut TestAppContext) {
         let (view, cx) = open(cx, facts());
-        let mut uplink = view.update(cx, |view, _| fake_link(view));
+        let mut uplink = view.update(cx, |view, cx| {
+            let uplink = fake_link(view);
+            feed_empty_snapshot(view, cx);
+            uplink
+        });
         cx.update(|window, cx| {
             window.refresh();
             window.draw(cx).clear(cx);
@@ -1900,8 +1948,13 @@ mod tests {
     #[gpui_kit::test]
     fn 空态靠上而不是垂直居中(cx: &mut TestAppContext) {
         let (view, cx) = open(cx, facts());
-        // 布局断言量的是正常（在线）状态：先连上，撤掉离线横幅再量。
-        let _uplink = view.update(cx, |view, _| fake_link(view));
+        // 布局断言量的是正常（在线 + 已有快照）状态：先连上、喂一帧空会话，
+        // 撤掉离线横幅、让空态成立，再量。
+        let _uplink = view.update(cx, |view, cx| {
+            let uplink = fake_link(view);
+            feed_empty_snapshot(view, cx);
+            uplink
+        });
         cx.update(|window, cx| {
             window.refresh();
             window.draw(cx).clear(cx);
@@ -2149,7 +2202,9 @@ mod tests {
     #[gpui_kit::test]
     fn 离线时横幅在场连上后撤下(cx: &mut TestAppContext) {
         let (view, cx) = open(cx, facts());
-        // 初始离线：还没连上守护进程。
+        // 初始离线：还没连上守护进程。横幅等「查过且失败」才画（首帧不画，
+        // 否则开窗就闪一下），这里模拟那次失败的结论。
+        view.update(cx, |view, cx| view.mark_unlinked(cx));
         cx.update(|window, cx| {
             window.refresh();
             window.draw(cx).clear(cx);
@@ -2378,6 +2433,60 @@ mod tests {
             assert_eq!(focus.index, Some(0), "应定位到带该 id 的消息");
             assert_eq!(focus.text.as_deref(), Some("要定位的那条"));
         });
+    }
+
+    /// 首帧不许把「还没查过」画成「离线」。
+    ///
+    /// `open_window` 在返回前同步画一帧，那时 `start_link` 的异步任务还没被
+    /// poll。按 `!online` 画横幅，窗口一开就闪一条黄底警告条、下一帧再自己
+    /// 消失——就是「管家窗口出来时闪一下」那个 bug。
+    #[gpui_kit::test]
+    fn 还没查过连接时不画离线横幅(cx: &mut TestAppContext) {
+        let (view, cx) = open(cx, facts());
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        assert!(
+            cx.debug_bounds("butler-offline").is_none(),
+            "连接结论未知时不该画离线横幅"
+        );
+
+        view.update(cx, |view, cx| view.mark_unlinked(cx));
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        assert!(
+            cx.debug_bounds("butler-offline").is_some(),
+            "查过且确实连不上，横幅才该出现"
+        );
+    }
+
+    /// 快照没到不画空态：问候语属于「会话确实为空」，不是首帧的占位。
+    /// 拿它顶会让开窗那一下先闪一句「晚上好，我是管家」再被会话顶掉。
+    #[gpui_kit::test]
+    fn 快照未到时不画空态问候(cx: &mut TestAppContext) {
+        let (view, cx) = open(cx, facts());
+        let _uplink = view.update(cx, |view, _| fake_link(view));
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        assert!(
+            cx.debug_bounds("butler-empty").is_none(),
+            "已连上但快照未到：空态还没成立"
+        );
+
+        view.update(cx, |view, cx| feed_empty_snapshot(view, cx));
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        assert!(
+            cx.debug_bounds("butler-empty").is_some(),
+            "快照确认会话为空之后才画问候"
+        );
     }
 }
 

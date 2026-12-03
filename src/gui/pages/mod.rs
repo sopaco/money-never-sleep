@@ -13,6 +13,7 @@ use gpui_kit::*;
 use super::components::*;
 use super::help_links::HelpLink;
 use super::theme::*;
+use crate::app::Snapshot;
 
 /// Scrollable page surface. Every page gets the same padding and rhythm, which
 /// is what makes the navigation feel like one product rather than six screens.
@@ -89,6 +90,146 @@ pub(crate) fn notice(text: impl Into<SharedString>, tone: (u32, u32)) -> Div {
         .text_size(px(12.5))
         .text_color(rgb(tone.0))
         .child(text.into())
+}
+
+// ── 首启动清单 ──────────────────────────────────────────────────────
+
+/// 清单里的一步该到哪里完成。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum StartTarget {
+    Profile,
+    Monthly,
+    Deposit,
+    Asset,
+    Report,
+}
+
+impl StartTarget {
+    /// 未完成时按钮上的动词。
+    pub(crate) fn action_label(self) -> &'static str {
+        match self {
+            Self::Profile => "去选择",
+            Self::Monthly => "去设置",
+            Self::Deposit => "入金",
+            Self::Asset => "添加标的",
+            Self::Report => "更新数据",
+        }
+    }
+}
+
+/// 「开始使用」的一步。
+pub(crate) struct StartStep {
+    pub target: StartTarget,
+    pub title: &'static str,
+    /// 当前状态，带具体数值——「已完成」本身不携带信息。
+    pub detail: String,
+    pub done: bool,
+}
+
+/// 首启动清单的**唯一**定义。
+///
+/// 总览页与计划页都从这里派生。两处各写一套时，用户会在两页看到不同的
+/// 「还差几步」；更糟的是计划页曾把「确认风险档位」硬编码成已完成——一个
+/// 从没选过档位的新用户，看到的是一排绿勾加一个 84% 的默认目标仓位。
+pub(crate) fn start_steps(data: &Snapshot) -> Vec<StartStep> {
+    let config = &data.config;
+    let profile_detail = if config.profile_confirmed {
+        format!("当前：{}", config.profile_label)
+    } else {
+        format!("当前：{} · 首启动默认值，建议确认", config.profile_label)
+    };
+    vec![
+        StartStep {
+            target: StartTarget::Profile,
+            title: "确认风险档位",
+            detail: profile_detail,
+            done: config.profile_confirmed,
+        },
+        StartStep {
+            target: StartTarget::Monthly,
+            title: "设置每月定投",
+            detail: if config.monthly > 0.0 {
+                format!("当前：{}", money(config.monthly))
+            } else {
+                "当前：未设置，计划无法分配金额".to_owned()
+            },
+            done: config.monthly > 0.0,
+        },
+        StartStep {
+            target: StartTarget::Deposit,
+            title: "入金",
+            detail: if data.cash > 0.005 {
+                format!("当前现金：{}", money(data.cash))
+            } else {
+                "登记转入账户的资金。".to_owned()
+            },
+            done: data.cash > 0.005,
+        },
+        StartStep {
+            target: StartTarget::Asset,
+            title: "添加标的",
+            detail: if data.positions.is_empty() {
+                "先建标的，再记录实际成交。".to_owned()
+            } else {
+                format!("当前：{} 个标的", data.positions.len())
+            },
+            done: !data.positions.is_empty(),
+        },
+        StartStep {
+            target: StartTarget::Report,
+            title: "生成第一份报告",
+            detail: if data.latest_report.is_some() {
+                "已有一份报告，可随时回看。".to_owned()
+            } else {
+                "抓取价格与情绪，留下决策记录。".to_owned()
+            },
+            done: data.latest_report.is_some(),
+        },
+    ]
+}
+
+/// 清单的一行：状态圆点、标题、当前值、右侧动作（未完成时才有）。
+pub(crate) fn start_step_row(step: &StartStep, action: Option<AnyElement>) -> Div {
+    let done = step.done;
+    div()
+        .h_flex()
+        .items_center()
+        .gap(px(10.))
+        .child(
+            div()
+                .h(px(18.))
+                .w(px(18.))
+                .flex_none()
+                .rounded(px(9.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgb(if done { SUCCESS_SOFT } else { NEUTRAL_SOFT }))
+                .text_size(px(11.))
+                .text_color(rgb(if done { SUCCESS } else { TEXT_TERTIARY }))
+                .child(if done { "✓" } else { "·" }),
+        )
+        .child(
+            div()
+                .v_flex()
+                .flex_1()
+                .min_w(px(0.))
+                .gap(px(1.))
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(if done { TEXT_SECONDARY } else { TEXT }))
+                        .child(step.title),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(rgb(TEXT_TERTIARY))
+                        .child(step.detail.clone()),
+                ),
+        )
+        .children(action)
 }
 
 #[cfg(all(test, feature = "gui-test"))]

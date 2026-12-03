@@ -9,7 +9,7 @@ use crate::gui::components::*;
 use crate::gui::help_links;
 use crate::gui::theme::*;
 
-use super::{card_header, card_header_linked, page_root};
+use super::{card_header, card_header_linked, notice, page_root};
 
 pub fn render(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElement {
     let mut root = page_root("page-settings");
@@ -90,6 +90,14 @@ pub fn render(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElement {
         card_pad()
             .gap(px(12.))
             .child(card_header_linked("风险档位", "", help_links::RISK_PROFILE))
+            // 首启动会静默套一个档位让首屏有数可看。不在这里说清楚，
+            // 用户会以为自己早就选过，然后按一个没读过的参数跑仓位。
+            .children((!config.profile_confirmed).then(|| {
+                notice(
+                    "当前是首启动的默认档位，不是你选的。选任意一个档位即可确认。",
+                    (WARNING, WARNING_SOFT),
+                )
+            }))
             .child(
                 div()
                     .h_flex()
@@ -151,7 +159,13 @@ pub fn render(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElement {
                                     .flex_1()
                                     .gap(px(4.))
                                     .child(caption("金额（元）"))
-                                    .child(Input::new(&shell.monthly)),
+                                    .child(Input::new(&shell.monthly))
+                                    .children(shell.field_error("monthly").map(|message| {
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(rgb(DANGER))
+                                            .child(message.to_owned())
+                                    })),
                             )
                             .child(
                                 Button::new("save-monthly")
@@ -363,17 +377,42 @@ pub fn render(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElement {
                     .h_flex()
                     .items_end()
                     .gap(px(12.))
-                    .child(number_field("每天最多", &shell.butler_daily, "次"))
-                    .child(number_field("每周最多", &shell.butler_weekly, "次"))
-                    .child(number_field("同一件事去重", &shell.butler_dedupe, "天")),
+                    .child(number_field(
+                        "每天最多",
+                        &shell.butler_daily,
+                        "次",
+                        shell.field_error("butler_daily"),
+                    ))
+                    .child(number_field(
+                        "每周最多",
+                        &shell.butler_weekly,
+                        "次",
+                        shell.field_error("butler_weekly"),
+                    ))
+                    .child(number_field(
+                        "同一件事去重",
+                        &shell.butler_dedupe,
+                        "天",
+                        shell.field_error("butler_dedupe"),
+                    )),
             )
             .child(
                 div()
                     .h_flex()
                     .items_end()
                     .gap(px(12.))
-                    .child(number_field("静音从", &shell.butler_quiet_start, "点"))
-                    .child(number_field("到", &shell.butler_quiet_end, "点"))
+                    .child(number_field(
+                        "静音从",
+                        &shell.butler_quiet_start,
+                        "点",
+                        shell.field_error("butler_quiet_start"),
+                    ))
+                    .child(number_field(
+                        "到",
+                        &shell.butler_quiet_end,
+                        "点",
+                        shell.field_error("butler_quiet_end"),
+                    ))
                     .child(div().flex_1())
                     .child(
                         Button::new("save-butler-policy")
@@ -492,18 +531,48 @@ pub fn render(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElement {
                 .h_flex()
                 .items_end()
                 .gap(px(12.))
-                .child(number_field("抓取间隔", &shell.butler_market_interval, "分钟"))
-                .child(number_field("突发阈值", &shell.butler_market_alert, "分"))
-                .child(number_field("简报阈值", &shell.butler_market_brief, "分")),
+                .child(number_field(
+                    "抓取间隔",
+                    &shell.butler_market_interval,
+                    "分钟",
+                    shell.field_error("market_interval"),
+                ))
+                .child(number_field(
+                    "突发阈值",
+                    &shell.butler_market_alert,
+                    "分",
+                    shell.field_error("market_alert"),
+                ))
+                .child(number_field(
+                    "简报阈值",
+                    &shell.butler_market_brief,
+                    "分",
+                    shell.field_error("market_brief"),
+                )),
         )
         .child(
             div()
                 .h_flex()
                 .items_end()
                 .gap(px(12.))
-                .child(number_field("市场类每天", &shell.butler_market_daily, "次"))
-                .child(number_field("每周", &shell.butler_market_weekly, "次"))
-                .child(number_field("两条间隔", &shell.butler_market_gap, "分钟")),
+                .child(number_field(
+                    "市场类每天",
+                    &shell.butler_market_daily,
+                    "次",
+                    shell.field_error("market_daily"),
+                ))
+                .child(number_field(
+                    "每周",
+                    &shell.butler_market_weekly,
+                    "次",
+                    shell.field_error("market_weekly"),
+                ))
+                .child(number_field(
+                    "两条间隔",
+                    &shell.butler_market_gap,
+                    "分钟",
+                    shell.field_error("market_gap"),
+                )),
         )
         .child(
             div()
@@ -515,7 +584,13 @@ pub fn render(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElement {
                         .v_flex()
                         .gap(px(4.))
                         .child(caption("简报时刻（逗号分隔）"))
-                        .child(div().w(px(190.)).child(Input::new(&shell.butler_market_times))),
+                        .child(div().w(px(190.)).child(Input::new(&shell.butler_market_times)))
+                        .children(shell.field_error("market_times").map(|message| {
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgb(DANGER))
+                                .child(message.to_owned())
+                        })),
                 )
                 .child(div().flex_1())
                 .child(
@@ -572,20 +647,31 @@ pub fn render(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElement {
 }
 
 /// 设置页里的窄数字输入：标签在上，输入框与单位在同一行。
-fn number_field(label: &'static str, input: &Entity<InputState>, unit: &'static str) -> AnyElement {
-    div()
-        .v_flex()
-        .gap(px(4.))
-        .child(caption(label))
-        .child(
+fn number_field(
+    label: &'static str,
+    input: &Entity<InputState>,
+    unit: &'static str,
+    error: Option<&str>,
+) -> AnyElement {
+    let mut field = div().v_flex().gap(px(4.)).child(caption(label)).child(
+        div()
+            .h_flex()
+            .items_center()
+            .gap(px(6.))
+            .child(div().w(px(68.)).child(Input::new(input)))
+            .child(caption(unit)),
+    );
+    // 错误就写在框下面：数字框有八个，把「参数有误」做成一条 toast 等于
+    // 让用户逐个试。
+    if let Some(message) = error {
+        field = field.child(
             div()
-                .h_flex()
-                .items_center()
-                .gap(px(6.))
-                .child(div().w(px(68.)).child(Input::new(input)))
-                .child(caption(unit)),
-        )
-        .into_any_element()
+                .text_size(px(11.))
+                .text_color(rgb(DANGER))
+                .child(message.to_owned()),
+        );
+    }
+    field.into_any_element()
 }
 
 fn badge_metric(label: &'static str, value: usize) -> Div {

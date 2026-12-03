@@ -13,7 +13,10 @@ use crate::gui::theme::*;
 use crate::gui::{AppShell, CashKind, Page, TradeSide};
 use chrono::NaiveDate;
 
-use super::{card_header, card_header_linked, notice, page_root, row};
+use super::{
+    StartStep, StartTarget, card_header, card_header_linked, notice, page_root, row,
+    start_step_row, start_steps,
+};
 
 pub fn render(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElement {
     // 720 首屏预算：首页比其它页更紧一档（顶部留白与卡片间距各收 3-6px），
@@ -24,21 +27,19 @@ pub fn render(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElement {
         (Some(data), _) => {
             let mood = Mood::resolve(Some(data));
             // F7：清单由数据派生，只有「收起」是一个持久化 bool。
-            let done = [
-                data.cash > 0.005,
-                !data.positions.is_empty(),
-                data.latest_report.is_some(),
-            ];
-            let completed = done.iter().filter(|step| **step).count();
-            let show_checklist = !shell.agent_settings.hide_start_checklist && completed < 3;
+            // 步骤定义在 `pages::start_steps`，与计划页同一份。
+            let steps = start_steps(data);
+            let completed = steps.iter().filter(|step| step.done).count();
+            let show_checklist =
+                !shell.agent_settings.hide_start_checklist && completed < steps.len();
             // 720 首屏预算：全空账户只放清单；部分完成时先看账户，再把
             // 剩下的步骤压成一条细条，不让引导挤掉曲线卡。
             if show_checklist {
                 if completed == 0 {
-                    root = root.child(start_checklist(done, cx));
+                    root = root.child(start_checklist(&steps, cx));
                 } else {
                     root = root.child(hero(data));
-                    root = root.child(start_strip(done, cx));
+                    root = root.child(start_strip(&steps, cx));
                 }
             } else {
                 root = root.child(hero(data));
@@ -848,40 +849,18 @@ fn report_card(shell: &AppShell, cx: &mut Context<AppShell>) -> Div {
     card
 }
 
-/// F7 空账户清单：每一步都从数据派生（现金 / 持仓 / 报告），只有「收起」
+/// F7 空账户清单：每一步都由 `pages::start_steps` 从数据派生，只有「收起」
 /// 落库。这样清单不会变成第二事实源，也不会把「还没做」永远挂在首页。
 /// 部分完成时的细条：只说还差什么，不重铺整张清单。
-fn start_strip(done: [bool; 3], cx: &mut Context<AppShell>) -> Div {
-    let labels = ["入金", "添加标的", "生成报告"];
-    let missing: Vec<&str> = labels
+fn start_strip(steps: &[StartStep], cx: &mut Context<AppShell>) -> Div {
+    let missing: Vec<&str> = steps
         .iter()
-        .zip(done)
-        .filter(|(_, done)| !done)
-        .map(|(label, _)| *label)
+        .filter(|step| !step.done)
+        .map(|step| step.title)
         .collect();
-
-    let action = if !done[0] {
-        Button::new("strip-start")
-            .compact()
-            .label("去完成")
-            .on_click(cx.listener(|shell, _, window, cx| {
-                shell.open_cash(CashKind::Deposit, window, cx);
-            }))
-            .into_any_element()
-    } else if !done[1] {
-        Button::new("strip-start")
-            .compact()
-            .label("去完成")
-            .on_click(cx.listener(|shell, _, window, cx| {
-                shell.open_add_asset(window, cx);
-            }))
-            .into_any_element()
-    } else {
-        Button::new("strip-start")
-            .compact()
-            .label("更新数据")
-            .on_click(cx.listener(|shell, _, _, cx| shell.refresh(cx)))
-            .into_any_element()
+    let action = match steps.iter().find(|step| !step.done) {
+        Some(step) => step_action(step.target, "strip-start", false, cx),
+        None => div().into_any_element(),
     };
 
     card_pad()
@@ -907,75 +886,27 @@ fn start_strip(done: [bool; 3], cx: &mut Context<AppShell>) -> Div {
         )
 }
 
-fn start_checklist(done: [bool; 3], cx: &mut Context<AppShell>) -> Div {
-    let completed = done.iter().filter(|step| **step).count();
+/// 一次铺开全部步骤。只给「一步都还没做」的账户用：此时清单本身就是这一屏
+/// 的内容，不必和 hero 抢位置。
+fn start_checklist(steps: &[StartStep], cx: &mut Context<AppShell>) -> Div {
+    let completed = steps.iter().filter(|step| step.done).count();
+    let first_missing = steps.iter().position(|step| !step.done);
 
-    let row = |done: bool, title: &'static str, body: &'static str, action: Option<AnyElement>| {
-        div()
-            .h_flex()
-            .items_center()
-            .gap(px(10.))
-            .child(
-                div()
-                    .h(px(18.))
-                    .w(px(18.))
-                    .rounded(px(9.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(rgb(if done { SUCCESS_SOFT } else { NEUTRAL_SOFT }))
-                    .text_size(px(11.))
-                    .text_color(rgb(if done { SUCCESS } else { TEXT_TERTIARY }))
-                    .child(if done { "✓" } else { "·" }),
-            )
-            .child(
-                div()
-                    .v_flex()
-                    .flex_1()
-                    .gap(px(1.))
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(if done { TEXT_SECONDARY } else { TEXT }))
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(rgb(TEXT_TERTIARY))
-                            .child(body),
-                    ),
-            )
-            .children(action)
-    };
-
-    let deposit = (!done[0]).then(|| {
-        Button::new("checklist-deposit")
-            .compact()
-            .primary()
-            .label("入金")
-            .on_click(cx.listener(|shell, _, window, cx| {
-                shell.open_cash(CashKind::Deposit, window, cx);
-            }))
-            .into_any_element()
-    });
-    let asset = (!done[1]).then(|| {
-        Button::new("checklist-asset")
-            .compact()
-            .label("添加标的")
-            .on_click(cx.listener(|shell, _, window, cx| {
-                shell.open_add_asset(window, cx);
-            }))
-            .into_any_element()
-    });
-    let report = (!done[2]).then(|| {
-        Button::new("checklist-report")
-            .compact()
-            .label("更新数据")
-            .on_click(cx.listener(|shell, _, _, cx| shell.refresh(cx)))
-            .into_any_element()
-    });
+    let rows: Vec<Div> = steps
+        .iter()
+        .enumerate()
+        .map(|(index, step)| {
+            let action = (!step.done).then(|| {
+                step_action(
+                    step.target,
+                    checklist_button_id(step.target),
+                    Some(index) == first_missing,
+                    cx,
+                )
+            });
+            start_step_row(step, action)
+        })
+        .collect();
 
     card_pad()
         .gap(px(10.))
@@ -993,7 +924,10 @@ fn start_checklist(done: [bool; 3], cx: &mut Context<AppShell>) -> Div {
                             div()
                                 .text_size(px(11.5))
                                 .text_color(rgb(TEXT_TERTIARY))
-                                .child(format!("{completed}/3 已完成，这里只显示还缺什么")),
+                                .child(format!(
+                                    "{completed}/{} 已完成，这里只显示还缺什么",
+                                    steps.len()
+                                )),
                         ),
                 )
                 .child(
@@ -1003,19 +937,49 @@ fn start_checklist(done: [bool; 3], cx: &mut Context<AppShell>) -> Div {
                         .on_click(cx.listener(|shell, _, _, cx| shell.dismiss_start_checklist(cx))),
                 ),
         )
-        .child(row(done[0], "入金", "登记转入账户的资金。", deposit))
-        .child(row(
-            done[1],
-            "添加标的",
-            "先建标的，再记录实际成交。",
-            asset,
-        ))
-        .child(row(
-            done[2],
-            "生成第一份报告",
-            "抓取价格与情绪，留下决策记录。",
-            report,
-        ))
+        .children(rows)
+}
+
+/// 按目标造一个动作按钮。主色只给第一个未完成项：五个主按钮等于没有主按钮。
+fn step_action(
+    target: StartTarget,
+    id: &'static str,
+    primary: bool,
+    cx: &mut Context<AppShell>,
+) -> AnyElement {
+    let mut button = Button::new(id).compact().label(target.action_label());
+    if primary {
+        button = button.primary();
+    }
+    match target {
+        StartTarget::Profile | StartTarget::Monthly => button
+            .on_click(cx.listener(|shell, _, _, cx| shell.navigate(Page::Settings, cx)))
+            .into_any_element(),
+        StartTarget::Deposit => button
+            .on_click(cx.listener(|shell, _, window, cx| {
+                shell.open_cash(CashKind::Deposit, window, cx);
+            }))
+            .into_any_element(),
+        StartTarget::Asset => button
+            .on_click(cx.listener(|shell, _, window, cx| {
+                shell.open_add_asset(window, cx);
+            }))
+            .into_any_element(),
+        StartTarget::Report => button
+            .on_click(cx.listener(|shell, _, _, cx| shell.refresh(cx)))
+            .into_any_element(),
+    }
+}
+
+/// 每步的按钮 id 必须稳定且互不相同，否则 GPUI 会把两行当成同一个元素。
+fn checklist_button_id(target: StartTarget) -> &'static str {
+    match target {
+        StartTarget::Profile => "checklist-profile",
+        StartTarget::Monthly => "checklist-monthly",
+        StartTarget::Deposit => "checklist-deposit",
+        StartTarget::Asset => "checklist-asset",
+        StartTarget::Report => "checklist-report",
+    }
 }
 
 fn skeleton() -> Div {
