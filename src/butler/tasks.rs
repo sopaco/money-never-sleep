@@ -5,7 +5,7 @@
 //! 不是任务。
 
 use anyhow::Result;
-use chrono::{DateTime, Local};
+use chrono::{DateTime, Local, NaiveDate};
 use serde::{Deserialize, Serialize};
 
 use super::butler_dir;
@@ -321,6 +321,22 @@ impl TaskBoard {
         report
     }
 
+    /// 今天被「到期未处理」归档的条数（报告的变化行用）。
+    ///
+    /// 只数真正过期后被归档的：手动 `drop` 一条尚未到期的任务不算，
+    /// 否则用户主动取消提醒也会被写成「到期未处理」。
+    pub fn expired_today(&self, today: NaiveDate) -> usize {
+        self.archived
+            .iter()
+            .filter(|task| {
+                task.state == TaskState::Dropped
+                    && task
+                        .finished_at
+                        .is_some_and(|at| at.date_naive() == today && task.is_expired(at))
+            })
+            .count()
+    }
+
     /// 每周复盘：同事件合并（保留最早到期的一条）、丢弃失效任务、归档旧记录。
     pub fn review(&mut self, now: DateTime<Local>) -> ReviewReport {
         let mut report = ReviewReport::default();
@@ -453,6 +469,15 @@ mod tests {
         assert!(board.pending().is_empty());
         assert_eq!(board.archived.len(), 1);
         assert_eq!(board.archived[0].state, TaskState::Dropped);
+        assert_eq!(board.expired_today(now().date_naive()), 1);
+
+        // 手动取消一条尚未到期的任务，不能被报告成「到期未处理」。
+        let mut board = TaskBoard::default();
+        board.tasks.push(task("cancel", 30));
+        let id = board.tasks[0].id.clone();
+        assert!(board.drop_task(&id, now()));
+        board.tick(now());
+        assert_eq!(board.expired_today(now().date_naive()), 0);
     }
 
     #[test]

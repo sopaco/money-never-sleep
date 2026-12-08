@@ -47,7 +47,7 @@ async fn main() -> Result<()> {
             price,
             date,
         } => cmd_sell(&code, shares, price, date)?,
-        Commands::Price { code, price } => cmd_price(&code, price)?,
+        Commands::Price { code, price, date } => cmd_price(&code, price, date)?,
         Commands::Remove { code } => cmd_remove(&code)?,
         Commands::Sentiment => cmd_sentiment().await?,
         Commands::Report { decide } => cmd_report(decide).await?,
@@ -730,12 +730,26 @@ fn parse_trade_date(text: Option<&str>) -> Result<Option<chrono::NaiveDate>> {
     Ok(Some(day))
 }
 
-fn cmd_price(code: &str, price: Option<f64>) -> Result<()> {
+fn cmd_price(code: &str, price: Option<f64>, date: Option<String>) -> Result<()> {
     let db = db::Database::open()?;
     match price {
         Some(p) => {
-            db.update_price(code, p)?;
-            println!("✓ {} 当前价格已更新为 ¥{:.2}", code, p);
+            // 手动价默认不声明价值日：用户填的往往是刚查到的旧净值，
+            // 落成今天会把滞后净值伪装成今日涨跌。`--date` 明确给了才记。
+            let as_of = parse_trade_date(date.as_deref())?;
+            db.update_price(code, p, as_of)?;
+            match as_of {
+                Some(day) => println!(
+                    "✓ {} 当前价格已更新为 ¥{:.2}（价值日 {}）",
+                    code,
+                    p,
+                    day.format("%Y-%m-%d")
+                ),
+                None => println!(
+                    "✓ {} 当前价格已更新为 ¥{:.2}（未声明价值日，报告按「价格未更新」处理）",
+                    code, p
+                ),
+            }
         }
         None => {
             let pos = db.get_position(code)?;
@@ -784,32 +798,6 @@ async fn cmd_sentiment() -> Result<()> {
     Ok(())
 }
 
-/// 汇总本月已发生的交易笔数与按现行费率估算的费用。
-///
-/// 卖出费按 30 天持有期估算（实际可能更低或更高），只用于报告量级参考。
-fn month_activity(db: &db::Database, config: &AppConfig) -> Result<report::MonthActivity> {
-    let txs = db.list_transactions(500)?;
-    let now = chrono::Local::now();
-    let prefix = now.format("%Y-%m").to_string();
-    let year_prefix = now.format("%Y").to_string();
-    let mut activity = report::MonthActivity::default();
-    for tx in txs.iter().filter(|t| t.tx_date.starts_with(&prefix)) {
-        activity.trades += 1;
-        let amount = tx.amount.abs();
-        activity.estimated_fees += if tx.tx_type == "buy" {
-            amount * config.costs.buy_rate()
-        } else {
-            amount * config.costs.total_sell_rate(30)
-        };
-    }
-    // 年度交易预算披露：把日频信号压缩为可执行建议，避免逐日跟单突破 10-20 次/年
-    activity.year_trades = txs
-        .iter()
-        .filter(|t| t.tx_date.starts_with(&year_prefix))
-        .count();
-    Ok(activity)
-}
-
 async fn cmd_report(force_decide: bool) -> Result<()> {
     // 与 `mns today` 同口径的价格时效：report 本身不刷价，直接读库里的 updated_at
     let db = db::Database::open()?;
@@ -841,7 +829,7 @@ async fn cmd_today(decide: bool, quiet: bool) -> Result<()> {
             update_err = Some("未获取到任何资产的最新价格".to_string());
         }
         for u in &batch.updates {
-            if let Err(e) = db.update_price(&u.asset_code, u.new_price) {
+            if let Err(e) = db.update_price(&u.asset_code, u.new_price, u.as_of) {
                 update_err = Some(format!("{} 写库失败: {}", u.asset_code, e));
             }
         }
@@ -1029,6 +1017,41 @@ async fn cmd_report_inner(
     )?;
     let tracking_since = db.portfolio_tracking_since()?;
 
+    // P1-3：过期检查必须在**报告生成路径**里做。报告是每周仪式产物，
+    // 不能依赖守护进程恰好活着；每次出报告都顺手归档到期 24h 未处理的
+    // 任务，当天变化行才有事实可引用。
+    let expired_tasks = money_never_sleep::butler::orchestrator::expire_tasks(chrono::Local::now());
+
+    // 腿快照与实际偏离同源（`actual_weight`），供明天的「今日变化」对比。
+    // 观察日也写：变化行不是买卖建议，两个报告类型都该看到腿往哪边漂。
+    let base_plan = strategy::calculate_rebalance_plan(
+        &config,
+        signal.effective_score,
+        cash,
+        &positions,
+        today,
+    );
+    let leg_rows: Vec<db::LegSnapshot> = base_plan
+        .legs
+        .iter()
+        .map(|leg| db::LegSnapshot {
+            category: leg.category.clone(),
+            value: leg.actual_weight / 100.0 * base_plan.total_assets,
+            drift_pp: leg.actual_drift_pp,
+        })
+        .collect();
+    db.upsert_leg_snapshots(today, &leg_rows)?;
+    let day_change = build_day_change(&db, today, cash, &positions, &base_plan, expired_tasks)?;
+    let activity = report::month_activity(&db, &config)?;
+    let execution = strategy::execution_card(
+        &config,
+        signal.effective_score,
+        cash,
+        &positions,
+        config.cashflow.monthly,
+        today,
+    );
+
     // 快照过期：无论是否决策日，一律观察版（force_decide 组合已在上方被拒绝）；
     // 其余情况（新鲜数据，或 ≤7 天的可用降级）走正常决策流
     let decide_today = !snapshot_expired && (signal.decision_day || force_decide);
@@ -1038,14 +1061,6 @@ async fn cmd_report_inner(
         let decide_note = display_note;
         let risk_warnings =
             strategy::check_risk_warnings(&config, signal.effective_score, &positions);
-        let plan = strategy::calculate_rebalance_plan(
-            &config,
-            signal.effective_score,
-            cash,
-            &positions,
-            today,
-        );
-        let activity = month_activity(&db, &config)?;
 
         report::generate_report(
             &config,
@@ -1060,11 +1075,13 @@ async fn cmd_report_inner(
             data.previous_1_year,
             cash,
             &positions,
-            &plan,
+            &base_plan,
+            &execution,
             &risk_warnings,
             &activity,
             price_age_days,
             tracking_since,
+            &day_change,
         )?
     } else {
         // 非决策日：只出观察报告，不给买卖建议
@@ -1073,8 +1090,11 @@ async fn cmd_report_inner(
             &signal,
             cash,
             &positions,
+            &execution,
+            &activity,
             price_age_days,
             tracking_since,
+            &day_change,
         )?
     };
 
@@ -1090,8 +1110,92 @@ async fn cmd_report_inner(
     Ok(())
 }
 
+/// 组装「今日变化」。所有「上一次」都取**严格早于今天**的记录：今天的
+/// 快照/价格在报告前已经写入，用 `<=` 会拿自己和自己比，永远 0。
+fn build_day_change(
+    db: &db::Database,
+    today: chrono::NaiveDate,
+    cash: f64,
+    positions: &[models::Position],
+    plan: &strategy::RebalancePlan,
+    expired_tasks: usize,
+) -> Result<report::DayChange> {
+    let total = cash
+        + positions
+            .iter()
+            .map(|p| p.market_value_or_cost())
+            .sum::<f64>();
+    let previous = db.previous_portfolio_snapshot(today)?;
+    let previous_legs = db.previous_leg_snapshots(today)?;
+
+    let legs = plan
+        .legs
+        .iter()
+        .map(|leg| {
+            let prev = previous_legs.as_ref().and_then(|(_, rows)| {
+                rows.iter()
+                    .find(|row| row.category == leg.category)
+                    .map(|row| row.drift_pp)
+            });
+            report::LegDayChange {
+                category_cn: leg.category_cn.clone(),
+                drift_pp: leg.actual_drift_pp,
+                prev_drift_pp: prev,
+            }
+        })
+        .collect();
+
+    let mut prices = Vec::with_capacity(positions.len());
+    for position in positions {
+        let rows = db.recent_price_rows(&position.asset_code, 2)?;
+        let Some((captured, latest, nav)) = rows.first().copied() else {
+            // 从未记录过价格：不编造涨跌，明确说没有记录。
+            prices.push(report::PriceDayChange {
+                code: position.asset_code.clone(),
+                name: position.asset_name.clone(),
+                latest: position.current_price.unwrap_or(position.cost_price),
+                previous: None,
+                prev_as_of: None,
+                as_of: today,
+                updated_today: false,
+            });
+            continue;
+        };
+        // 新鲜度按**价值日**判：抓取日只说明今天跑过刷价，QDII 净值滞后
+        // 2–4 天时拿到的是旧净值，不能算「今天涨跌」。升级前的老记录没有
+        // nav_date，一律按未更新处理，等下一次刷价补齐。
+        let updated_today = nav == Some(today);
+        prices.push(report::PriceDayChange {
+            code: position.asset_code.clone(),
+            name: position.asset_name.clone(),
+            latest,
+            previous: if updated_today {
+                rows.get(1).map(|row| row.1)
+            } else {
+                None
+            },
+            prev_as_of: if updated_today {
+                rows.get(1).map(|row| row.2.unwrap_or(row.0))
+            } else {
+                None
+            },
+            as_of: nav.unwrap_or(captured),
+            updated_today,
+        });
+    }
+
+    Ok(report::DayChange {
+        total,
+        prev_total: previous.map(|row| row.total_value),
+        prev_date: previous.map(|row| row.date),
+        legs,
+        prices,
+        expired_tasks,
+    })
+}
+
 fn cmd_plan(monthly_arg: Option<f64>) -> Result<()> {
-    let config = AppConfig::load()?;
+    let mut config = AppConfig::load()?;
     let db = db::Database::open()?;
 
     let monthly = monthly_arg.unwrap_or(config.cashflow.monthly);
@@ -1100,6 +1204,8 @@ fn cmd_plan(monthly_arg: Option<f64>) -> Result<()> {
             "未设置月投入金额：用 `mns plan --monthly 3000` 或 `mns config cashflow.monthly 3000` 设置"
         );
     }
+    // --monthly 只影响本次展示；同步到副本，保证进度行与执行卡同一个数。
+    config.cashflow.monthly = monthly;
 
     let history = db.recent_fear_greed_scores(90)?;
     let latest = history
@@ -1113,98 +1219,39 @@ fn cmd_plan(monthly_arg: Option<f64>) -> Result<()> {
     let cash = db.get_cash_balance()?;
     let positions = db.list_positions()?;
     let plan = strategy::calculate_monthly_plan(&config, score, cash, &positions, monthly);
+    let execution = strategy::execution_card(&config, score, cash, &positions, monthly, today);
+    let activity = report::month_activity(&db, &config)?;
 
     println!("=================================================================");
     println!("   定投计划：每月 ¥{:.0}（只买不卖）", monthly);
     println!("=================================================================");
     println!();
     // 与报告同口径：今日档目标 + 中性档目标并排，避免读者把 77% 当成今天的目标
+    let holdings: f64 = positions
+        .iter()
+        .map(models::Position::market_value_or_cost)
+        .sum::<f64>()
+        + 0.0;
+    let actual_risk_pct = if cash + holdings > 0.0 {
+        holdings / (cash + holdings) * 100.0
+    } else {
+        0.0
+    };
     println!(
-        "风险档位: {} | 决策分数 {:.1} | 今日{}档目标 {:.0}%（中性档 {:.0}%）",
+        "风险档位: {} | 决策分数 {:.1} | 今日{}档目标 {:.0}%（当前实际 {:.1}%，中性档 {:.0}%）",
         config.profile_label(),
         score,
         signal.effective_zone,
         plan.target_risk_weight,
+        actual_risk_pct,
         config.effective_neutral_weight()
     );
-    println!("当前与偏离按含本月新钱的总资产计");
+    println!("当前权重/偏离按实际总资产；本月执行卡只在预算内分配，补记历史不占本月预算");
     println!();
 
-    let mut table = Table::new();
-    table
-        .load_preset(UTF8_FULL)
-        .apply_modifier(UTF8_ROUND_CORNERS);
-    table.set_header(vec![
-        Cell::new("腿"),
-        Cell::new("目标权重"),
-        Cell::new("当前权重"),
-        Cell::new("偏离"),
-        Cell::new("本月买入"),
-    ]);
-    for leg in &plan.legs {
-        table.add_row(vec![
-            Cell::new(&leg.category_cn),
-            Cell::new(format!("{:.0}%", leg.target_weight)),
-            Cell::new(format!("{:.0}%", leg.current_weight)),
-            Cell::new(format!("{:+.1}pp", leg.drift_pp)),
-            Cell::new(format!("¥{:.0}", leg.amount)),
-        ]);
-    }
-    table.add_row(vec![
-        Cell::new("合计"),
-        Cell::new(""),
-        Cell::new(""),
-        Cell::new(""),
-        Cell::new(format!("¥{:.0}", plan.total_buy)),
-    ]);
-    println!("{}", table);
-    println!();
-
-    // 「合计」只含可执行金额：缺标的的腿已被引擎清零（NO_INSTRUMENT_REASON），
-    // 缺口必须如实说明，否则用户会以为这 ¥500 全能按表投出去。
-    if plan.total_buy + 0.01 < monthly {
-        println!(
-            "可执行 ¥{:.0} / 月投入 ¥{:.0}：缺口 ¥{:.0} 留在现金，补齐标的后继续。",
-            plan.total_buy,
-            monthly,
-            monthly - plan.total_buy
-        );
-        println!();
-    }
-
-    if plan.legs.iter().all(|l| l.items.is_empty()) {
-        println!("持仓池为空，先用 `mns add <代码> <名称> <类别>` 添加标的。");
-        return Ok(());
-    }
-
-    println!("标的分配:");
-    for leg in &plan.legs {
-        if leg.items.is_empty() {
-            // 原来的静默跳过让「买入 ¥101」下面一条明细都没有，用户只能猜。
-            if leg.hold_reason.as_deref() == Some(strategy::NO_INSTRUMENT_REASON) {
-                println!(
-                    "  {}：{}{}",
-                    leg.category_cn,
-                    strategy::NO_INSTRUMENT_REASON,
-                    report::NO_INSTRUMENT_ACTION_CLI
-                );
-            }
-            continue;
-        }
-        println!("  {}（¥{:.0}）", leg.category_cn, leg.amount);
-        for item in &leg.items {
-            println!(
-                "    {} {}  ¥{:.0}",
-                item.asset_code, item.asset_name, item.amount
-            );
-        }
-    }
-
-    let fees = plan.estimated_fees(&config.costs);
-    println!();
-    println!(
-        "合计 ¥{:.0}（费用前）| 预计申购费约 ¥{:.0}（按现行费率估算）",
-        plan.total_buy, fees
+    print!(
+        "{}",
+        report::render_month_execution(&config, &activity, &execution)
     );
     println!("提示: 执行后用 `mns buy <代码> <份额> <价格>` 记录，未买完的钱留在现金里下月继续。");
     println!("定投不产生收益 alpha，提升的是储蓄率与执行纪律。");
@@ -2027,96 +2074,352 @@ fn cmd_backtest_validate(iterations: usize, block: usize) -> Result<()> {
 }
 
 fn cmd_config_params() -> Result<()> {
-    println!("可调参数列表（`mns config <键> <值>` 修改，改后立即生效）:");
-    println!();
-    println!("  【目标仓位曲线】风险资产占总资产的目标权重(%)，逆向策略要求随情绪升高单调不增");
-    println!("    target_weight.extreme_fear     极度恐慌 (默认: 85)");
-    println!("    target_weight.fear             恐慌     (默认: 75)");
-    println!("    target_weight.neutral          中性     (默认: 60)");
-    println!("    target_weight.greed            贪婪     (默认: 45)");
-    println!("    target_weight.extreme_greed    极度贪婪 (默认: 35)");
-    println!();
-    println!("  【再平衡与信号】（实盘与回测共用，不允许两条链路各设一套）");
-    println!("    rebalance.band_pp                    偏离带(百分点)，越大交易越少 (默认: 4)");
-    println!("    rebalance.min_trade_amount           最小交易金额 (默认: 500)");
-    println!("    rebalance.min_holding_days_for_sell  卖出最短持有天数 (默认: 30)");
-    println!("    rebalance.signal_smooth_days         决策信号平滑天数 (默认: 7)");
-    println!("    rebalance.zone_confirm_days          区间切换确认天数 (默认: 3)");
-    println!("    rebalance.decision_weekday           决策日 0=每天 / 1-7=周一..周日 (默认: 5)");
-    println!();
-    println!("  【风险档位与现金流】");
-    println!(
-        "    profile                     无档位/稳健/平衡/进取/custom（core_blend 0/0.4/0.6/0.8；档位抬高常驻仓位，不降低风险）"
-    );
-    println!("    target_weight.mode          阶梯 step 或线性 linear 过渡");
-    println!("    cashflow.monthly            `mns plan` 默认月投入金额");
-    println!();
-    println!("  【成本与现金】");
-    println!("    costs.buy_fee_pct           买入费率% (默认: 0.12)");
-    println!("    costs.sell_fee_pct          卖出固定费率%，场外基金为 0 (默认: 0.0)");
-    println!("    costs.cash_annual_yield     闲置现金年化% (默认: 1.3)");
-    println!("    (阶梯赎回费与按通道结算参数需直接编辑 config.toml 的 [costs] / [channels])");
-    println!();
-    println!("  【实盘审计】`mns backtest` 默认链路");
-    println!("    backtest.data_path                   实盘日频数据集路径");
-    println!("    backtest.freshness_sla_days          数据新鲜度 SLA 天数 (默认: 30)");
-    println!("    backtest.initial_cash                账户期初本金 (默认: 10000)");
-    println!("    backtest.entry_date                  真实入场日 YYYY-MM-DD");
-    println!("    backtest.annual_trade_budget_min/max 年度交易预算 (默认: 10 / 20)");
-    println!("    backtest.decision_interval           daily / weekly / monthly (默认: weekly)");
-    println!("    backtest.execution_lag_days          信号到成交的滞后天数，须 >=1 (默认: 1)");
-    println!("    backtest.permutation_iterations      置换检验次数，须 >=100 (默认: 300)");
-    println!("    backtest.significance_percentile     择时显著性分位门槛 (默认: 80)");
-    println!("    [channels.*] qdii_feeder / cn_feeder / on_exchange_etf 各自的费率、");
-    println!("                 赎回阶梯、T+n 结算、每日限购、滑点与代理跟踪损耗");
-    println!();
-    println!("  【情绪阈值】决定区间划分");
-    println!("    thresholds.extreme_fear    极度恐慌阈值 (默认: 30)");
-    println!("    thresholds.fear            恐慌阈值 (默认: 45)");
-    println!("    thresholds.neutral         中性阈值 (默认: 55)");
-    println!("    thresholds.greed           贪婪阈值 (默认: 70)");
-    println!();
-    println!("  【资产配置】风险资产内部比例，三者之和须为 100");
-    println!("    allocation.us_stocks / cn_stocks / counter_cyclical");
-    println!();
-    println!("  【显示】不驱动交易，仅改变报告/持仓表展示");
-    println!("    settings.annualized_target_high  年化收益 ≥ 此值(%)时绿色标记 (默认: 15)");
-    println!();
-    println!("  【买入冷静期】只做减速与留痕，不阻断交易、不改仓位");
-    println!("    guardrail.enabled          是否启用过热提示 (默认: true)");
-    println!("    guardrail.hot_threshold    触发提示的 FGI 分数 (默认: 75)");
-    println!("    guardrail.cooldown_days    建议延迟的交易日数 (默认: 1)");
-    println!("    guardrail.show_stats       显示历史描述性统计（未通过显著性检验）");
-    println!("    注: 自动否决买入在长期上行资产池上期望为负，故本功能不拦截。");
-    println!("        详见 docs/guardrail-experiment-2026-11-08.md");
-    println!();
-    println!("  【市场雷达】管家主动播报外部事件与行情（只做背景，不参与买卖决策）");
-    println!("    butler.market_enabled           是否抓取外部新闻与指数 (默认: true)");
-    println!("    butler.market_interval_minutes  抓取间隔分钟，30–720 (默认: 120)");
-    println!(
-        "    butler.market_brief_times       每日简报时刻，逗号分隔 HH:MM (默认: 08:10,20:40)"
-    );
-    println!("    butler.market_alert_threshold   突发提醒阈值 0.3–1.5 (默认: 0.85)");
-    println!("    butler.market_brief_threshold   进入简报的最低分 0.2–1.5 (默认: 0.60)");
-    println!("    butler.market_daily_cap         市场类提醒每天上限 (默认: 2)，与纪律提醒分开计");
-    println!("    butler.market_weekly_cap        市场类提醒每周滚动上限 (默认: 8)");
-    println!("    butler.market_min_gap_minutes   两条市场提醒的最小间隔 (默认: 30)");
-    println!("    查看当前结果: `mns-butler news`（`--why` 看打分，`--fetch` 立刻抓一次）");
-    println!();
-    println!("用法示例:");
-    println!(
-        "  mns backtest                           # 实盘审计：有效性检验 + 牛熊分段 + 账户镜像"
-    );
-    println!("  mns backtest mirror                    # 只看严格执行 vs 实际执行");
-    println!("  mns backtest asset --dataset hs300     # 单资产对照实验（含 A 股本地信号对照）");
-    println!("  mns backtest update-data               # 重建三层日频数据集（含新鲜度校验）");
-    println!("  mns backtest validate-full             # 只看统计检验（可 --iterations 覆盖次数）");
-    println!(
-        "  mns backtest legacy                    # 已降级：2016-2025 月频代理对比，不可用于实盘"
-    );
-    println!("  mns guard                              # 查看当前是否处于买入冷静期");
-    println!("  mns config rebalance.band_pp 6          # 放宽偏离带以减少交易");
+    // 配置读不出来时退回默认值：这条命令的职责是「查清单」，不该因为
+    // 尚未 init 就直接失败。当前值列会因此与默认值相同。
+    let config = AppConfig::load().unwrap_or_else(|_| AppConfig::default_config());
+    print!("{}", config_params_text(&config));
     Ok(())
+}
+
+fn param_line(out: &mut String, config: &AppConfig, text: &str, key: &str) {
+    use std::fmt::Write as _;
+
+    let current = config.get_value(key).unwrap_or_else(|| "-".to_owned());
+    let _ = writeln!(out, "{text} 当前: {current}");
+}
+
+fn config_params_text(config: &AppConfig) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    out.push_str("可调参数列表（`mns config <键> <值>` 修改，改后立即生效）:\n\n");
+
+    out.push_str(
+        "  【目标仓位曲线】风险资产占总资产的目标权重(%)，逆向策略要求随情绪升高单调不增\n",
+    );
+    param_line(
+        &mut out,
+        config,
+        "    target_weight.extreme_fear     极度恐慌 (默认: 85)",
+        "target_weight.extreme_fear",
+    );
+    param_line(
+        &mut out,
+        config,
+        "    target_weight.fear             恐慌     (默认: 75)",
+        "target_weight.fear",
+    );
+    param_line(
+        &mut out,
+        config,
+        "    target_weight.neutral          中性     (默认: 60)",
+        "target_weight.neutral",
+    );
+    param_line(
+        &mut out,
+        config,
+        "    target_weight.greed            贪婪     (默认: 45)",
+        "target_weight.greed",
+    );
+    param_line(
+        &mut out,
+        config,
+        "    target_weight.extreme_greed    极度贪婪 (默认: 35)",
+        "target_weight.extreme_greed",
+    );
+    out.push('\n');
+
+    out.push_str("  【再平衡与信号】（实盘与回测共用，不允许两条链路各设一套）\n");
+    param_line(
+        &mut out,
+        config,
+        "    rebalance.band_pp                    偏离带(百分点)，越大交易越少 (默认: 4)",
+        "rebalance.band_pp",
+    );
+    param_line(
+        &mut out,
+        config,
+        "    rebalance.min_trade_amount           最小交易金额 (默认: 500)",
+        "rebalance.min_trade_amount",
+    );
+    param_line(
+        &mut out,
+        config,
+        "    rebalance.min_holding_days_for_sell  卖出最短持有天数 (默认: 30)",
+        "rebalance.min_holding_days_for_sell",
+    );
+    param_line(
+        &mut out,
+        config,
+        "    rebalance.signal_smooth_days         决策信号平滑天数 (默认: 7)",
+        "rebalance.signal_smooth_days",
+    );
+    param_line(
+        &mut out,
+        config,
+        "    rebalance.zone_confirm_days          区间切换确认天数 (默认: 3)",
+        "rebalance.zone_confirm_days",
+    );
+    param_line(
+        &mut out,
+        config,
+        "    rebalance.decision_weekday           决策日 0=每天 / 1-7=周一..周日 (默认: 5)",
+        "rebalance.decision_weekday",
+    );
+    out.push('\n');
+
+    out.push_str("  【风险档位与现金流】\n");
+    let _ = writeln!(
+        out,
+        "    profile                     无档位/稳健/平衡/进取/custom（core_blend 0/0.4/0.6/0.8；档位抬高常驻仓位，不降低风险） 当前: {}（core_blend {}）",
+        config.profile_label(),
+        config.profile.core_blend
+    );
+    param_line(
+        &mut out,
+        config,
+        "    target_weight.mode          阶梯 step 或线性 linear 过渡",
+        "target_weight.mode",
+    );
+    param_line(
+        &mut out,
+        config,
+        "    cashflow.monthly            `mns plan` 默认月投入金额",
+        "cashflow.monthly",
+    );
+    out.push('\n');
+
+    out.push_str("  【成本与现金】\n");
+    param_line(
+        &mut out,
+        config,
+        "    costs.buy_fee_pct           买入费率% (默认: 0.12)",
+        "costs.buy_fee_pct",
+    );
+    param_line(
+        &mut out,
+        config,
+        "    costs.sell_fee_pct          卖出固定费率%，场外基金为 0 (默认: 0.0)",
+        "costs.sell_fee_pct",
+    );
+    param_line(
+        &mut out,
+        config,
+        "    costs.cash_annual_yield     闲置现金年化% (默认: 1.3)",
+        "costs.cash_annual_yield",
+    );
+    out.push_str(
+        "    (阶梯赎回费与按通道结算参数需直接编辑 config.toml 的 [costs] / [channels])\n\n",
+    );
+
+    out.push_str("  【实盘审计】`mns backtest` 默认链路\n");
+    param_line(
+        &mut out,
+        config,
+        "    backtest.data_path                   实盘日频数据集路径",
+        "backtest.data_path",
+    );
+    param_line(
+        &mut out,
+        config,
+        "    backtest.freshness_sla_days          数据新鲜度 SLA 天数 (默认: 30)",
+        "backtest.freshness_sla_days",
+    );
+    param_line(
+        &mut out,
+        config,
+        "    backtest.initial_cash                账户期初本金 (默认: 10000)",
+        "backtest.initial_cash",
+    );
+    param_line(
+        &mut out,
+        config,
+        "    backtest.entry_date                  真实入场日 YYYY-MM-DD",
+        "backtest.entry_date",
+    );
+    let _ = writeln!(
+        out,
+        "    backtest.annual_trade_budget_min/max 年度交易预算 (默认: 10 / 20) 当前: {} / {}",
+        config.backtest.annual_trade_budget_min, config.backtest.annual_trade_budget_max
+    );
+    param_line(
+        &mut out,
+        config,
+        "    backtest.decision_interval           daily / weekly / monthly (默认: weekly)",
+        "backtest.decision_interval",
+    );
+    param_line(
+        &mut out,
+        config,
+        "    backtest.execution_lag_days          信号到成交的滞后天数，须 >=1 (默认: 1)",
+        "backtest.execution_lag_days",
+    );
+    param_line(
+        &mut out,
+        config,
+        "    backtest.permutation_iterations      置换检验次数，须 >=100 (默认: 300)",
+        "backtest.permutation_iterations",
+    );
+    param_line(
+        &mut out,
+        config,
+        "    backtest.significance_percentile     择时显著性分位门槛 (默认: 80)",
+        "backtest.significance_percentile",
+    );
+    out.push_str("    [channels.*] qdii_feeder / cn_feeder / on_exchange_etf 各自的费率、\n");
+    let _ = writeln!(
+        out,
+        "                 赎回阶梯、T+n 结算、每日限购、滑点与代理跟踪损耗 当前: QDII 单只单日上限 ¥{:.0} / T+{}，A股场外上限 ¥{:.0} / T+{}",
+        config.channels.qdii_feeder.daily_subscription_cap,
+        config.channels.qdii_feeder.settlement_days,
+        config.channels.cn_feeder.daily_subscription_cap,
+        config.channels.cn_feeder.settlement_days
+    );
+    out.push('\n');
+
+    out.push_str("  【情绪阈值】决定区间划分\n");
+    param_line(
+        &mut out,
+        config,
+        "    thresholds.extreme_fear    极度恐慌阈值 (默认: 30)",
+        "thresholds.extreme_fear",
+    );
+    param_line(
+        &mut out,
+        config,
+        "    thresholds.fear            恐慌阈值 (默认: 45)",
+        "thresholds.fear",
+    );
+    param_line(
+        &mut out,
+        config,
+        "    thresholds.neutral         中性阈值 (默认: 55)",
+        "thresholds.neutral",
+    );
+    param_line(
+        &mut out,
+        config,
+        "    thresholds.greed           贪婪阈值 (默认: 70)",
+        "thresholds.greed",
+    );
+    out.push('\n');
+
+    out.push_str("  【资产配置】风险资产内部比例，三者之和须为 100\n");
+    let _ = writeln!(
+        out,
+        "    allocation.us_stocks / cn_stocks / counter_cyclical 当前: {:.0} / {:.0} / {:.0}",
+        config.allocation.us_stocks,
+        config.allocation.cn_stocks,
+        config.allocation.counter_cyclical
+    );
+    out.push('\n');
+
+    out.push_str("  【显示】不驱动交易，仅改变报告/持仓表展示\n");
+    param_line(
+        &mut out,
+        config,
+        "    settings.annualized_target_high  年化收益 ≥ 此值(%)时绿色标记 (默认: 15)",
+        "settings.annualized_target_high",
+    );
+    out.push('\n');
+
+    out.push_str("  【买入冷静期】只做减速与留痕，不阻断交易、不改仓位\n");
+    param_line(
+        &mut out,
+        config,
+        "    guardrail.enabled          是否启用过热提示 (默认: true)",
+        "guardrail.enabled",
+    );
+    param_line(
+        &mut out,
+        config,
+        "    guardrail.hot_threshold    触发提示的 FGI 分数 (默认: 75)",
+        "guardrail.hot_threshold",
+    );
+    param_line(
+        &mut out,
+        config,
+        "    guardrail.cooldown_days    建议延迟的交易日数 (默认: 1)",
+        "guardrail.cooldown_days",
+    );
+    param_line(
+        &mut out,
+        config,
+        "    guardrail.show_stats       显示历史描述性统计（未通过显著性检验）",
+        "guardrail.show_stats",
+    );
+    out.push_str("    注: 自动否决买入在长期上行资产池上期望为负，故本功能不拦截。\n");
+    out.push_str("        详见 docs/guardrail-experiment-2026-11-08.md\n\n");
+
+    out.push_str("  【市场雷达】管家主动播报外部事件与行情（只做背景，不参与买卖决策）\n");
+    param_line(
+        &mut out,
+        config,
+        "    butler.market_enabled           是否抓取外部新闻与指数 (默认: true)",
+        "butler.market_enabled",
+    );
+    param_line(
+        &mut out,
+        config,
+        "    butler.market_interval_minutes  抓取间隔分钟，30–720 (默认: 120)",
+        "butler.market_interval_minutes",
+    );
+    param_line(
+        &mut out,
+        config,
+        "    butler.market_brief_times       每日简报时刻，逗号分隔 HH:MM (默认: 08:10,20:40)",
+        "butler.market_brief_times",
+    );
+    param_line(
+        &mut out,
+        config,
+        "    butler.market_alert_threshold   突发提醒阈值 0.3–1.5 (默认: 0.85)",
+        "butler.market_alert_threshold",
+    );
+    param_line(
+        &mut out,
+        config,
+        "    butler.market_brief_threshold   进入简报的最低分 0.2–1.5 (默认: 0.60)",
+        "butler.market_brief_threshold",
+    );
+    param_line(
+        &mut out,
+        config,
+        "    butler.market_daily_cap         市场类提醒每天上限 (默认: 2)，与纪律提醒分开计",
+        "butler.market_daily_cap",
+    );
+    param_line(
+        &mut out,
+        config,
+        "    butler.market_weekly_cap        市场类提醒每周滚动上限 (默认: 8)",
+        "butler.market_weekly_cap",
+    );
+    param_line(
+        &mut out,
+        config,
+        "    butler.market_min_gap_minutes   两条市场提醒的最小间隔 (默认: 30)",
+        "butler.market_min_gap_minutes",
+    );
+    out.push_str("    查看当前结果: `mns-butler news`（`--why` 看打分，`--fetch` 立刻抓一次）\n\n");
+
+    out.push_str("用法示例:\n");
+    out.push_str(
+        "  mns backtest                           # 实盘审计：有效性检验 + 牛熊分段 + 账户镜像\n",
+    );
+    out.push_str("  mns backtest mirror                    # 只看严格执行 vs 实际执行\n");
+    out.push_str(
+        "  mns backtest asset --dataset hs300     # 单资产对照实验（含 A 股本地信号对照）\n",
+    );
+    out.push_str("  mns backtest update-data               # 重建三层日频数据集（含新鲜度校验）\n");
+    out.push_str(
+        "  mns backtest validate-full             # 只看统计检验（可 --iterations 覆盖次数）\n",
+    );
+    out.push_str(
+        "  mns backtest legacy                    # 已降级：2016-2025 月频代理对比，不可用于实盘\n",
+    );
+    out.push_str("  mns guard                              # 查看当前是否处于买入冷静期\n");
+    out.push_str("  mns config rebalance.band_pp 6          # 放宽偏离带以减少交易\n");
+    out
 }
 
 async fn cmd_update_prices() -> Result<()> {
@@ -2147,7 +2450,7 @@ async fn cmd_update_prices() -> Result<()> {
     println!("{}", "-".repeat(66));
 
     for update in &batch.updates {
-        db.update_price(&update.asset_code, update.new_price)?;
+        db.update_price(&update.asset_code, update.new_price, update.as_of)?;
 
         let old = update
             .old_price
@@ -2228,6 +2531,10 @@ async fn cmd_market() -> Result<()> {
 
 /// 个股基础分析
 async fn cmd_analyze(symbol: &str) -> Result<()> {
+    if symbol.len() == 6 && symbol.chars().all(|c| c.is_ascii_digit()) {
+        return cmd_analyze_fund(symbol).await;
+    }
+
     println!("📊 分析: {}\n", symbol);
 
     let quote = market::fetch_stock_quote(symbol).await?;
@@ -2263,4 +2570,97 @@ async fn cmd_analyze(symbol: &str) -> Result<()> {
     println!("{}", table);
 
     Ok(())
+}
+
+/// 场外基金（6 位纯数字）的报价。走东财基金接口，不碰 Yahoo——
+/// Yahoo chart 对 6 位基金代码直接 404，这正是旧版 `mns analyze 007605` 失败的原因。
+async fn cmd_analyze_fund(code: &str) -> Result<()> {
+    println!("📊 分析: {}\n", code);
+
+    let Some(fund) = quote::fetch_fund_quote(code).await? else {
+        anyhow::bail!(
+            "东方财富基金接口没有返回 {}。请核对代码；若代码已清盘/停售，接口会返回空。",
+            code
+        );
+    };
+
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let updated_today = fund.as_of.starts_with(&today);
+
+    let mut table = Table::new();
+    table
+        .load_preset(UTF8_FULL)
+        .apply_modifier(UTF8_ROUND_CORNERS)
+        .set_header(vec!["项目", "数值"]);
+
+    table.add_row(vec![Cell::new("基金代码"), Cell::new(&fund.code)]);
+    table.add_row(vec![Cell::new("名称"), Cell::new(&fund.name)]);
+    table.add_row(vec![
+        Cell::new(if fund.is_estimate {
+            "当前估值"
+        } else {
+            "单位净值"
+        }),
+        Cell::new(format!("{:.4}", fund.price)),
+    ]);
+
+    if let Some(change) = fund.change_percent {
+        let color = if change >= 0.0 {
+            Color::Green
+        } else {
+            Color::Red
+        };
+        table.add_row(vec![
+            Cell::new("日涨跌"),
+            Cell::new(format!("{:+.2}%", change)).fg(color),
+        ]);
+    } else {
+        table.add_row(vec![Cell::new("日涨跌"), Cell::new("—（接口未给）")]);
+    }
+
+    table.add_row(vec![
+        Cell::new(if fund.is_estimate {
+            "估值时间"
+        } else {
+            "净值日期"
+        }),
+        Cell::new(&fund.as_of),
+    ]);
+    let status = if updated_today {
+        "已更新"
+    } else {
+        "今日未更新（显示最近一次公布值）"
+    };
+    table.add_row(vec![Cell::new("数据状态"), Cell::new(status)]);
+
+    println!("{}", table);
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_params_shows_default_and_effective_value() {
+        let mut config = AppConfig::default_config();
+        let text = config_params_text(&config);
+        assert!(text.contains("rebalance.band_pp"));
+        assert!(
+            text.contains("偏离带(百分点)，越大交易越少 (默认: 4) 当前: 4"),
+            "默认值必须与当前值并列，实际输出：{text}"
+        );
+
+        config.rebalance.band_pp = 6.0;
+        let text = config_params_text(&config);
+        assert!(
+            text.contains("(默认: 4) 当前: 6"),
+            "改了配置后必须显示生效值 6，实际输出：{text}"
+        );
+        assert!(
+            text.contains("QDII 单只单日上限 ¥520"),
+            "执行条件里必须包含本地 QDII 上限，实际输出：{text}"
+        );
+    }
 }

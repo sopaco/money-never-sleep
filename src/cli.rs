@@ -91,6 +91,10 @@ pub enum Commands {
         code: String,
         /// 当前价格 (省略则查看当前价格)
         price: Option<f64>,
+        /// 价格对应的价值日（YYYY-MM-DD）。不填 = 不知道价值日，
+        /// 报告按「价格未更新」处理，不会当成今天涨跌
+        #[arg(long)]
+        date: Option<String>,
     },
 
     /// 删除资产

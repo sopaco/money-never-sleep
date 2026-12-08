@@ -668,7 +668,7 @@ fn facts_block(facts: &AccountFacts) -> String {
     }
 
     if facts.plan_lines.is_empty() {
-        lines.push("- 本月计划：没有可执行的下单".to_owned());
+        lines.push("- 本月执行卡：没有可执行的下单".to_owned());
     } else {
         let items: Vec<String> = facts
             .plan_lines
@@ -686,7 +686,32 @@ fn facts_block(facts: &AccountFacts) -> String {
                 )
             })
             .collect();
-        lines.push(format!("- 本月计划：{}", items.join("；")));
+        lines.push(format!("- 本月执行卡：{}", items.join("；")));
+    }
+    if facts.month_plan > 0.0 {
+        lines.push(format!(
+            "- 本月进度：计划 {} / 已执行 {} / 缺口 {}",
+            money(facts.month_plan),
+            money(facts.month_bought),
+            money(facts.month_gap)
+        ));
+    }
+    if facts.prev_month_gap > 0.01 {
+        lines.push(format!(
+            "- 上月（{}）遗留待补：已执行 {} / 缺口 {}（补记进上月，不占本月预算）",
+            facts.prev_month_label,
+            money(facts.prev_month_bought),
+            money(facts.prev_month_gap)
+        ));
+    }
+    if facts.diagnostic_buy > 0.0 {
+        lines.push(format!(
+            "- 再平衡诊断：回到目标需买入 {}（不是本月执行额）",
+            money(facts.diagnostic_buy)
+        ));
+    }
+    if let Some(note) = &facts.unallocated_note {
+        lines.push(format!("- 执行卡未分配：{note}"));
     }
     if let Some(reason) = &facts.plan_blocked {
         lines.push(format!("- 计划被拦下：{reason}"));
@@ -778,6 +803,7 @@ mod tests {
                 confirmed: true,
                 samples_used: 7,
             }),
+            ..AccountFacts::default()
         }
     }
 
@@ -802,6 +828,29 @@ mod tests {
             "管家要能真的建提醒，而不是说自己做不到"
         );
         assert!(goal.contains("查不到就直说没有"));
+    }
+
+    #[test]
+    fn 首轮把执行卡进度与再平衡诊断写进事实() {
+        // 管家不能只念逐腿金额：本月已执行多少、缺口多少、诊断多少，
+        // 必须与报告/CLI/GUI 同源出现，且诊断要标明不是执行额。
+        let mut facts = rich();
+        facts.month_plan = 500.0;
+        facts.month_bought = 0.0;
+        facts.month_gap = 500.0;
+        facts.diagnostic_buy = 659.34;
+        facts.unallocated_note = Some("黄金腿已到位".to_owned());
+        let goal = opening_goal("本月计划要买多少", &facts, &[], &[]);
+        assert!(goal.contains("本月执行卡：沪深300 买入 ¥3,200"), "{goal}");
+        assert!(
+            goal.contains("本月进度：计划 ¥500 / 已执行 ¥0 / 缺口 ¥500"),
+            "{goal}"
+        );
+        assert!(
+            goal.contains("再平衡诊断：回到目标需买入 ¥659（不是本月执行额）"),
+            "{goal}"
+        );
+        assert!(goal.contains("执行卡未分配：黄金腿已到位"), "{goal}");
     }
 
     #[test]

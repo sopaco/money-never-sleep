@@ -329,7 +329,27 @@ fn plan_reply(facts: &AccountFacts) -> String {
         return format!("本月计划被拦下了：{blocked}。这是计划页的结论，不是我另算的。");
     }
     if facts.plan_lines.is_empty() {
-        return "本月计划没有可执行的下单：各腿都在带宽内，或者还没到该动的时候。".to_owned();
+        let progress = if facts.month_plan > 0.0 {
+            format!(
+                "本月计划 {}，已执行 {}，缺口 {}。",
+                money(facts.month_plan),
+                money(facts.month_bought),
+                money(facts.month_gap)
+            )
+        } else {
+            String::new()
+        };
+        let diagnostic = if facts.diagnostic_buy > 0.01 {
+            format!(
+                "再平衡诊断：回到目标需买入 {}，不是本月执行额。",
+                money(facts.diagnostic_buy)
+            )
+        } else {
+            String::new()
+        };
+        return format!(
+            "本月执行卡没有可执行的下单：各腿都在带宽内，或者已到位。{progress}{diagnostic}"
+        );
     }
     let rows: Vec<String> = facts
         .plan_lines
@@ -340,8 +360,31 @@ fn plan_reply(facts: &AccountFacts) -> String {
             format!("{} {action} {}", line.name, money(line.amount.abs()))
         })
         .collect();
+    let planned: f64 = facts
+        .plan_lines
+        .iter()
+        .map(|line| line.amount.max(0.0))
+        .sum();
+    let progress = if facts.month_plan > 0.0 {
+        format!(
+            "本月计划 {}，已执行 {}，缺口 {}。",
+            money(facts.month_plan),
+            money(facts.month_bought),
+            money(facts.month_gap)
+        )
+    } else {
+        String::new()
+    };
+    let diagnostic = if facts.diagnostic_buy > planned + 0.01 {
+        format!(
+            "再平衡诊断：回到目标需买入 {}，不是本月执行额。",
+            money(facts.diagnostic_buy)
+        )
+    } else {
+        String::new()
+    };
     format!(
-        "本月计划 {} 笔：{}。按不按计划走由你定，下单得你自己来。",
+        "本月执行卡 {} 笔：{}。{progress}{diagnostic}按不按计划走由你定，下单得你自己来。",
         facts.plan_lines.len(),
         rows.join("；")
     )
@@ -760,6 +803,49 @@ mod tests {
         assert_eq!(classify("本月计划要买多少"), Intent::Plan);
         assert!(reply.contains("A股 买 ¥2,000"), "实际 {reply}");
         assert!(reply.contains("美股 买 ¥1,500"), "实际 {reply}");
+        assert!(schedule::validate_dialogue(&reply).is_ok());
+    }
+
+    #[test]
+    fn 问计划时同步念本月进度与再平衡诊断() {
+        // 数字与报告/CLI/GUI 同源：执行卡逐腿 + 自然月已执行。
+        let mut facts = rich_facts();
+        facts.plan_lines = vec![
+            crate::butler::orchestrator::PlanLine {
+                name: "美股".to_owned(),
+                amount: 327.0,
+            },
+            crate::butler::orchestrator::PlanLine {
+                name: "A股".to_owned(),
+                amount: 173.0,
+            },
+        ];
+        facts.month_plan = 500.0;
+        facts.month_bought = 0.0;
+        facts.month_gap = 500.0;
+        facts.diagnostic_buy = 659.34;
+        let reply = reply("本月计划要买多少", &facts);
+        assert!(reply.contains("本月计划 ¥500"), "实际 {reply}");
+        assert!(reply.contains("已执行 ¥0"), "实际 {reply}");
+        assert!(reply.contains("缺口 ¥500"), "实际 {reply}");
+        assert!(
+            reply.contains("再平衡诊断：回到目标需买入 ¥659，不是本月执行额"),
+            "实际 {reply}"
+        );
+        assert!(schedule::validate_dialogue(&reply).is_ok());
+    }
+
+    #[test]
+    fn 计划没有可执行腿时仍交代本月进度而不是空话() {
+        let mut facts = rich_facts();
+        facts.plan_lines.clear();
+        facts.month_plan = 500.0;
+        facts.month_bought = 500.0;
+        facts.month_gap = 0.0;
+        let reply = reply("本月计划要买多少", &facts);
+        assert!(reply.contains("没有可执行的下单"), "实际 {reply}");
+        assert!(reply.contains("已执行 ¥500"), "实际 {reply}");
+        assert!(reply.contains("缺口 ¥0"), "实际 {reply}");
         assert!(schedule::validate_dialogue(&reply).is_ok());
     }
 

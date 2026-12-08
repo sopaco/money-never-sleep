@@ -82,6 +82,33 @@ pub struct AccountFacts {
     /// 计划被拦下的原因（如现金不足），没有则为 `None`。
     #[serde(default)]
     pub plan_blocked: Option<String>,
+    /// 本月执行卡：预算 min(月投入, 现金)。
+    #[serde(default)]
+    pub plan_budget: f64,
+    /// 本月计划（自然月）。
+    #[serde(default)]
+    pub month_plan: f64,
+    /// 本月已执行买入。
+    #[serde(default)]
+    pub month_bought: f64,
+    /// 本月计划 - 已执行。
+    #[serde(default)]
+    pub month_gap: f64,
+    /// 上月月份标签（如「11 月」）。
+    #[serde(default)]
+    pub prev_month_label: String,
+    /// 上月已执行买入。
+    #[serde(default)]
+    pub prev_month_bought: f64,
+    /// 上月遗留待补。
+    #[serde(default)]
+    pub prev_month_gap: f64,
+    /// 再平衡诊断：回到目标所需买入（不是本月执行额）。
+    #[serde(default)]
+    pub diagnostic_buy: f64,
+    /// 执行卡未分配的人话（已到位 / 缺口留到下月 / 现金封顶）。
+    #[serde(default)]
+    pub unallocated_note: Option<String>,
     /// 下一个决策日（ISO 日期）。每天决策时为 `None`。
     #[serde(default)]
     pub next_decision_day: Option<String>,
@@ -148,12 +175,11 @@ impl AccountFacts {
             .sum();
 
         // 只搬有实际金额的腿：`has_orders` 用的是同一个 1 元门槛，否则会
-        // 念出一串「买入 ¥0」。
-        let plan_lines: Vec<PlanLine> = snapshot
-            .plan
-            .as_ref()
-            .map(|plan| {
-                plan.legs
+        // 念出一串「买入 ¥0」。金额取本月执行卡，与报告/CLI/GUI 同源。
+        let execution_card = snapshot.execution.as_ref();
+        let plan_lines: Vec<PlanLine> = execution_card
+            .map(|card| {
+                card.legs
                     .iter()
                     .filter(|leg| leg.amount.abs() >= 1.0)
                     .map(|leg| PlanLine {
@@ -162,6 +188,18 @@ impl AccountFacts {
                     })
                     .collect()
             })
+            .or_else(|| {
+                snapshot.plan.as_ref().map(|plan| {
+                    plan.legs
+                        .iter()
+                        .filter(|leg| leg.amount.abs() >= 1.0)
+                        .map(|leg| PlanLine {
+                            name: leg.category_cn.clone(),
+                            amount: leg.amount,
+                        })
+                        .collect()
+                })
+            })
             .unwrap_or_default();
 
         Self {
@@ -169,7 +207,10 @@ impl AccountFacts {
             band_pp: snapshot.config.band_pp,
             drift,
             new_cash_today,
-            plan_ready: snapshot.plan.as_ref().is_some_and(|plan| plan.has_orders()),
+            plan_ready: execution_card
+                .map(|card| card.has_orders())
+                .or_else(|| snapshot.plan.as_ref().map(|plan| plan.has_orders()))
+                .unwrap_or(false),
             heavy_page: None,
             promises_due: Vec::new(),
             total_assets: clean_zero(snapshot.total_assets),
@@ -178,6 +219,31 @@ impl AccountFacts {
             positions_count: snapshot.positions.len(),
             plan_lines,
             plan_blocked: snapshot.plan_blocked.clone(),
+            plan_budget: execution_card
+                .map(|card| clean_zero(card.budget))
+                .unwrap_or(0.0),
+            month_plan: execution_card
+                .map(|card| clean_zero(card.monthly))
+                .unwrap_or(0.0),
+            month_bought: execution_card
+                .map(|card| clean_zero(card.month_bought))
+                .unwrap_or(0.0),
+            month_gap: execution_card
+                .map(|card| clean_zero(card.month_gap))
+                .unwrap_or(0.0),
+            prev_month_label: execution_card
+                .map(|card| card.prev_month_label.clone())
+                .unwrap_or_default(),
+            prev_month_bought: execution_card
+                .map(|card| clean_zero(card.prev_month_bought))
+                .unwrap_or(0.0),
+            prev_month_gap: execution_card
+                .map(|card| clean_zero(card.prev_month_gap))
+                .unwrap_or(0.0),
+            diagnostic_buy: execution_card
+                .map(|card| clean_zero(card.diagnostic_buy))
+                .unwrap_or(0.0),
+            unallocated_note: execution_card.and_then(|card| card.unallocated_note.clone()),
             next_decision_day: snapshot.next_decision_day.map(|day| day.to_string()),
             data_date: Some(snapshot.as_of.to_string()),
             sentiment: snapshot.signal.as_ref().map(|signal| SentimentFacts {
@@ -222,6 +288,29 @@ impl AccountFacts {
 /// （butlerd 走 `spawn_blocking`），同步 CLI 直接调用即可。
 pub fn ledger_facts(now: DateTime<Local>) -> AccountFacts {
     ledger_facts_report(now).0
+}
+
+/// 每次唤醒先做一次内存级过期检查：到点超过 24h 仍未处理的任务归档为
+/// 「已过期未处理」。只搬状态、不产生通知；巡检/报告从 `tasks.json` 读取
+/// 当天归档数，在变化行里出现一次。
+///
+/// 不另起定时器：唤醒本身就是检查节拍。调用方不得已持有写锁。
+/// 返回今天被「到期未处理」归档的条数，报告可直接复用，不必再读一次盘。
+pub fn expire_tasks(now: DateTime<Local>) -> usize {
+    let _guard = super::writer_lock();
+    let Ok(mut board) = TaskBoard::load() else {
+        return 0;
+    };
+    let report = board.tick(now);
+    // 当天已有归档也要数出来：守护进程可能先唤醒并归档，报告后跑时
+    // `tick` 无新动作，但这一天的变化行仍须出现一次，不能因为先后顺序消失。
+    let expired = board.expired_today(now.date_naive());
+    if (report.dropped > 0 || report.archived > 0)
+        && let Err(error) = board.save()
+    {
+        eprintln!("mns-butlerd: 过期任务归档写入失败：{error:#}");
+    }
+    expired
 }
 
 /// 同 [`ledger_facts`]，但把账本读取失败的原因带出来。
@@ -440,6 +529,88 @@ fn truncate_chars(text: &str, max: usize) -> String {
     out
 }
 
+/// 最近一次真正开口时的账户状态快照。
+///
+/// 用来回答「账户其实没变，为什么又提醒一次」：总资产变动 <0.5% 且没有
+/// 腿跨出带宽，视为同一状态；同一状态 3 天内只提醒一次。快照只在**开口
+/// 成功**后更新，抑制不会把基线挪走——否则连续被抑制的日子会互相覆盖，
+/// 账户真的变了也看不出来。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentInitSnapshot {
+    pub at: DateTime<Local>,
+    pub total_assets: f64,
+    /// 开口时跨出带宽的腿（按 key 排序）。
+    #[serde(default)]
+    pub out_of_band: Vec<String>,
+}
+
+impl AgentInitSnapshot {
+    pub fn from_facts(facts: &AccountFacts, at: DateTime<Local>) -> Self {
+        Self {
+            at,
+            total_assets: facts.total_assets,
+            out_of_band: out_of_band_legs(facts),
+        }
+    }
+
+    /// 账户状态是否「没变」：总资产相对变动 <0.5%，且跨带宽的腿完全一致。
+    ///
+    /// 没有资产（0 或负）时不启用这条规则：那是数据缺失，不该冒充「没变」。
+    pub fn same_account_state(&self, facts: &AccountFacts) -> bool {
+        if self.total_assets <= 0.0 || facts.total_assets <= 0.0 {
+            return false;
+        }
+        let change = (facts.total_assets - self.total_assets).abs() / self.total_assets;
+        change < 0.005 && self.out_of_band == out_of_band_legs(facts)
+    }
+}
+
+/// 当前跨出带宽的腿，按 key 排序。`band_pp` 为 0 时任何偏离都算跨带。
+pub fn out_of_band_legs(facts: &AccountFacts) -> Vec<String> {
+    let mut rows: Vec<String> = facts
+        .drift
+        .iter()
+        .filter(|row| row.drift_pp.abs() > facts.band_pp)
+        .map(|row| row.key.clone())
+        .collect();
+    rows.sort();
+    rows
+}
+
+/// 账户状态没变、且最近一次开口还在 `days` 天内 → 这次不该再说。
+pub fn agent_init_state_repeat(
+    snapshot: Option<&AgentInitSnapshot>,
+    facts: &AccountFacts,
+    now: DateTime<Local>,
+    days: i64,
+) -> bool {
+    snapshot.is_some_and(|snapshot| {
+        now - snapshot.at < chrono::Duration::days(days.max(1))
+            && snapshot.same_account_state(facts)
+    })
+}
+
+/// 决策日前一天的「预告开口」豁免：当天允许一次，不被 3 天同状态规则压掉。
+///
+/// 那天说「明天是决策日、当前偏离多少」有信息量，不该因为账户看起来没变
+/// 就沉默。豁免只针对同状态节流，额度、静音与 1 小时尝试节奏照旧；当天
+/// 已经开过一次口就不再豁免，保证「一次」而不是整晚反复说。
+pub fn decision_eve_open(
+    decision_weekday: u32,
+    ledger: &SpeakLedger,
+    now: DateTime<Local>,
+) -> bool {
+    let today = now.date_naive();
+    let tomorrow = today + chrono::Duration::days(1);
+    if crate::signal::next_decision_day(today, decision_weekday) != Some(tomorrow) {
+        return false;
+    }
+    !ledger
+        .records
+        .iter()
+        .any(|record| record.reason == SpeakReason::AgentInit && record.at.date_naive() == today)
+}
+
 /// 需要持久化的管家状态（记忆与任务各自落盘，见 `Memory::save` /
 /// `TaskBoard::save`）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -463,6 +634,9 @@ pub struct ButlerState {
     /// 这个计数——正常沉默是合法回答，不是故障。
     #[serde(default)]
     pub agent_init_failures: u32,
+    /// 最近一次 agent 主动开口时的账户状态。`None` = 还没开口过。
+    #[serde(default)]
+    pub last_agent_init_snapshot: Option<AgentInitSnapshot>,
 }
 
 /// agent-init 与上一次尝试之间至少隔这么久（常规节奏，无失败时）。
@@ -577,6 +751,14 @@ pub struct Notice {
     /// 同样的 id，重读不会漂移。
     #[serde(default)]
     pub notice_id: String,
+    /// 这条只是审计：本来会发，但被限频/同主题去重拦下了。
+    ///
+    /// 只写 `outbox.jsonl`，不进 `pending.jsonl`，也不会弹通知。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub suppressed: bool,
+    /// 被抑制的原因（人话）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suppressed_reason: Option<String>,
 }
 
 impl Notice {
@@ -612,9 +794,43 @@ pub fn enqueue_notice(at: DateTime<Local>, candidate: &SpeakCandidate) -> Result
         draft: candidate.draft.clone(),
         chat: candidate.chat.clone(),
         notice_id: notice_id_for(at, &candidate.trigger),
+        suppressed: false,
+        suppressed_reason: None,
     };
     let line = serde_json::to_string(&notice)?;
     super::store::append_line(&outbox_path(), &line)
+}
+
+/// 留痕一条「本来会发、被抑制」的通知。
+///
+/// 与 [`enqueue_notice`] 的区别只有两个：多写 `suppressed: true` 与原因，
+/// 且**不**进 `pending.jsonl`——抑制不是投递失败，不该在宿主上线后补弹。
+pub fn enqueue_suppressed(
+    at: DateTime<Local>,
+    candidate: &SpeakCandidate,
+    reason: &str,
+) -> Result<()> {
+    enqueue_suppressed_at(&outbox_path(), at, candidate, reason)
+}
+
+fn enqueue_suppressed_at(
+    path: &std::path::Path,
+    at: DateTime<Local>,
+    candidate: &SpeakCandidate,
+    reason: &str,
+) -> Result<()> {
+    let notice = Notice {
+        at,
+        reason: candidate.reason,
+        trigger: candidate.trigger.clone(),
+        draft: candidate.draft.clone(),
+        chat: None,
+        notice_id: notice_id_for(at, &candidate.trigger),
+        suppressed: true,
+        suppressed_reason: Some(reason.to_owned()),
+    };
+    let line = serde_json::to_string(&notice)?;
+    super::store::append_line(path, &line)
 }
 
 /// 守护进程判定的开口。GUI 读走之后合并进会话存档（`conversation.json`
@@ -633,6 +849,8 @@ pub fn enqueue_pending(at: DateTime<Local>, candidate: &SpeakCandidate) -> Resul
         draft: candidate.draft.clone(),
         chat: candidate.chat.clone(),
         notice_id: notice_id_for(at, &candidate.trigger),
+        suppressed: false,
+        suppressed_reason: None,
     };
     let line = serde_json::to_string(&notice)?;
     super::store::append_line(&pending_path(), &line)
@@ -1306,6 +1524,124 @@ mod tests {
     }
 
     #[test]
+    fn 被抑制的通知落outbox且带原因() {
+        let dir =
+            std::env::temp_dir().join(format!("mns-butler-suppressed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("outbox.jsonl");
+        let candidate = SpeakCandidate {
+            reason: SpeakReason::MarketEvent,
+            trigger: "event:rate:美联储+2".to_owned(),
+            draft: "第二条美联储消息".to_owned(),
+            chat: Some("会话版".to_owned()),
+        };
+        enqueue_suppressed_at(&path, at(20, 9), &candidate, "同主题 24 小时内已提醒过").unwrap();
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        let value: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+        assert_eq!(value["suppressed"], true);
+        assert_eq!(value["suppressed_reason"], "同主题 24 小时内已提醒过");
+        assert_eq!(value["trigger"], "event:rate:美联储+2");
+        // 抑制行不进投递队列，也不带会话文案。
+        assert!(value.get("chat").is_none(), "抑制只留痕，不投递");
+        // 旧行（没有 suppressed 字段）仍能反序列化，且默认不抑制。
+        let old: Notice =
+            serde_json::from_str(r#"{"at":"2026-12-08T08:00:00+08:00","reason":"MarketEvent","trigger":"event:rate:x","draft":"x","notice_id":"n1"}"#)
+                .unwrap();
+        assert!(!old.suppressed);
+        assert!(old.suppressed_reason.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 决策日前一天允许一次预告开口() {
+        fn dec(day: u32, hour: u32) -> DateTime<Local> {
+            Local
+                .with_ymd_and_hms(2026, 12, day, hour, 0, 0)
+                .single()
+                .unwrap()
+        }
+
+        let ledger = SpeakLedger::default();
+        // 2026-11-19 周四，次日 11-20 周五是决策日。
+        assert!(decision_eve_open(5, &ledger, at(19, 9)));
+        // 12-10 周四 → 次日 12-11 决策日，放行一次。
+        assert!(decision_eve_open(5, &ledger, dec(10, 9)));
+        // 决策日当天、前一天之前、每天决策、非法星期都不豁免。
+        assert!(!decision_eve_open(5, &ledger, dec(11, 9)));
+        assert!(!decision_eve_open(5, &ledger, at(18, 9)));
+        assert!(!decision_eve_open(5, &ledger, at(20, 9)));
+        assert!(!decision_eve_open(0, &ledger, at(19, 9)));
+        assert!(!decision_eve_open(8, &ledger, at(19, 9)));
+
+        // 当天已经真正开过口：不再豁免，避免整晚反复说。
+        let mut spoken = SpeakLedger::default();
+        spoken.records.push(crate::butler::schedule::SpeakRecord {
+            at: at(19, 8),
+            trigger: "agent-init:2026-11-19:1".to_owned(),
+            reason: SpeakReason::AgentInit,
+        });
+        assert!(!decision_eve_open(5, &spoken, at(19, 10)));
+        // 昨天开过口不影响今天这次。
+        let mut yesterday = SpeakLedger::default();
+        yesterday
+            .records
+            .push(crate::butler::schedule::SpeakRecord {
+                at: at(18, 8),
+                trigger: "agent-init:2026-11-18:1".to_owned(),
+                reason: SpeakReason::AgentInit,
+            });
+        assert!(decision_eve_open(5, &yesterday, at(19, 10)));
+    }
+
+    #[test]
+    fn 账户状态未变按总资产与跨带腿判定() {
+        let mut base = facts();
+        base.total_assets = 10_000.0;
+        let snapshot = AgentInitSnapshot::from_facts(&base, at(20, 9));
+        assert_eq!(snapshot.out_of_band, vec!["us_stocks".to_owned()]);
+
+        // 变动 <0.5% 且跨带腿一致 → 视为没变。
+        base.total_assets = 10_040.0;
+        assert!(snapshot.same_account_state(&base));
+
+        // 超过 0.5% → 变了，允许再开口。
+        base.total_assets = 10_060.0;
+        assert!(!snapshot.same_account_state(&base));
+
+        // 腿跨出/跨回带宽也算状态改变（A股从 -2.0pp 变成 -5.0pp）。
+        base.total_assets = 10_010.0;
+        base.drift[1].drift_pp = -5.0;
+        assert!(!snapshot.same_account_state(&base));
+
+        // 数据缺失不冒充「没变」。
+        base.total_assets = 0.0;
+        assert!(!snapshot.same_account_state(&base));
+
+        // 3 天窗口：状态没变时，窗口内抑制、窗口外放行。
+        let mut steady = facts();
+        steady.total_assets = 10_000.0;
+        let snapshot = AgentInitSnapshot::from_facts(&steady, at(20, 9));
+        assert!(agent_init_state_repeat(
+            Some(&snapshot),
+            &steady,
+            at(22, 9),
+            3
+        ));
+        assert!(!agent_init_state_repeat(
+            Some(&snapshot),
+            &steady,
+            at(24, 9),
+            3
+        ));
+        assert!(
+            !agent_init_state_repeat(None, &steady, at(22, 9), 3),
+            "从没开口过不抑制"
+        );
+    }
+
+    #[test]
     fn 会话版文案随pending往返且旧行没有它() {
         let dir = std::env::temp_dir().join(format!("mns-butler-chat-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1318,6 +1654,8 @@ mod tests {
             draft: "美股偏离 6.9pp，等决策日处理。".to_owned(),
             chat: Some("不用现在动，等 27 日再看。".to_owned()),
             notice_id: notice_id_for(at(23, 12), "agent-init:2026-11-23"),
+            suppressed: false,
+            suppressed_reason: None,
         };
         let old = serde_json::json!({
             "at": at(23, 13),
@@ -1408,6 +1746,8 @@ mod tests {
             draft: "该看计划了".to_owned(),
             chat: None,
             notice_id: notice_id_for(at(20, 9), "task:x"),
+            suppressed: false,
+            suppressed_reason: None,
         };
 
         assert!(record_notice_delivered_at(&path, &notice).unwrap());

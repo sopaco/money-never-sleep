@@ -17,7 +17,9 @@ fn pad_display(s: &str, width: usize) -> String {
     }
 }
 use crate::models::Position;
-use crate::strategy::{LegPlan, NO_INSTRUMENT_REASON, RebalancePlan, RiskAdvice, RiskWarning};
+use crate::strategy::{
+    ExecutionCard, LegPlan, NO_INSTRUMENT_REASON, RebalancePlan, RiskAdvice, RiskWarning,
+};
 
 /// 「缺标的」原因在 CLI 侧的下一步动作（引擎只存原因，去处由各界面拼）。
 pub const NO_INSTRUMENT_ACTION_CLI: &str = "，用 mns add 补齐";
@@ -72,6 +74,102 @@ pub struct MonthActivity {
     pub estimated_fees: f64,
     /// 本年度已发生的买卖笔数（用于年度交易预算披露）
     pub year_trades: usize,
+    /// 本月（自然月）已执行的买入合计；卖出不计入定投执行
+    pub month_bought: f64,
+    /// 本月已执行买入按持仓类别汇总，名称已本地化（如「A股」）。顺序固定。
+    pub month_spend: Vec<(String, f64)>,
+    /// 本月已执行但代码已不在持仓池的金额（不猜类别）
+    pub unclassified_spent: f64,
+    /// 上月已执行的买入合计（用于「上月遗留待补」一行）
+    pub prev_month_bought: f64,
+    /// 上月月份标签，如「11 月」
+    pub prev_month_label: String,
+    /// 上月已执行买入按类别汇总
+    pub prev_month_spend: Vec<(String, f64)>,
+    /// 上月已执行但代码已不在持仓池的金额
+    pub prev_unclassified_spent: f64,
+}
+
+/// 汇总本月已发生的交易笔数与按现行费率估算的费用。
+///
+/// 卖出费按 30 天持有期估算（实际可能更低或更高），只用于报告量级参考。
+/// 报告、CLI 与 GUI 共用这一份，避免「本月已执行」三处各算一遍。
+pub fn month_activity(db: &crate::db::Database, config: &AppConfig) -> Result<MonthActivity> {
+    let txs = db.list_transactions(500)?;
+    let positions = db.list_positions()?;
+    let now = Local::now();
+    let prefix = now.format("%Y-%m").to_string();
+    let year_prefix = now.format("%Y").to_string();
+    let mut activity = MonthActivity::default();
+    for tx in txs.iter().filter(|t| t.tx_date.starts_with(&prefix)) {
+        activity.trades += 1;
+        let amount = tx.amount.abs();
+        activity.estimated_fees += if tx.tx_type == "buy" {
+            amount * config.costs.buy_rate()
+        } else {
+            amount * config.costs.total_sell_rate(30)
+        };
+    }
+    // 年度交易预算披露：把日频信号压缩为可执行建议，避免逐日跟单突破 10-20 次/年
+    activity.year_trades = txs
+        .iter()
+        .filter(|t| t.tx_date.starts_with(&year_prefix))
+        .count();
+
+    // 定投执行只认买入；按持仓类别汇总，代码已不在持仓池的标「未归类」。
+    let (month_bought, month_spend, unclassified_spent) =
+        spend_by_category(&txs, &positions, &prefix);
+    activity.month_bought = month_bought;
+    activity.month_spend = month_spend;
+    activity.unclassified_spent = unclassified_spent;
+
+    // 上月同口径：用于把「上月遗留待补」和「本月计划」分成两行，不混成一笔。
+    let today = now.date_naive();
+    let prev_month = today.with_day(1).unwrap_or(today) - chrono::Duration::days(1);
+    let prev_prefix = prev_month.format("%Y-%m").to_string();
+    let (prev_bought, prev_spend, prev_unclassified) =
+        spend_by_category(&txs, &positions, &prev_prefix);
+    activity.prev_month_bought = prev_bought;
+    activity.prev_month_spend = prev_spend;
+    activity.prev_unclassified_spent = prev_unclassified;
+    activity.prev_month_label = format!("{} 月", chrono::Datelike::month(&prev_month));
+
+    Ok(activity)
+}
+
+/// 某个月的买入流水按持仓类别汇总。返回 (合计, 分类合计, 未归类)。
+fn spend_by_category(
+    txs: &[crate::models::Transaction],
+    positions: &[Position],
+    month_prefix: &str,
+) -> (f64, Vec<(String, f64)>, f64) {
+    const ORDER: [&str; 3] = ["us_stocks", "cn_stocks", "counter_cyclical"];
+    let mut sums: Vec<(String, f64)> = ORDER
+        .iter()
+        .map(|key| (crate::strategy::category_cn(key).to_string(), 0.0))
+        .collect();
+    let mut unclassified = 0.0;
+    let mut total = 0.0;
+    for tx in txs
+        .iter()
+        .filter(|t| t.tx_type == "buy" && t.tx_date.starts_with(month_prefix))
+    {
+        let amount = tx.amount.abs();
+        total += amount;
+        match positions.iter().find(|p| p.asset_code == tx.asset_code) {
+            Some(pos) => {
+                let name = crate::strategy::category_cn(&pos.category);
+                if let Some((_, sum)) = sums.iter_mut().find(|(label, _)| label == name) {
+                    *sum += amount;
+                } else {
+                    unclassified += amount;
+                }
+            }
+            None => unclassified += amount,
+        }
+    }
+    sums.retain(|(_, sum)| *sum > 0.0);
+    (total, sums, unclassified)
 }
 
 /// 日报口径披露：把「日频建议」与「回测结论」的口径差异写进报告本身，
@@ -97,6 +195,11 @@ fn round_hundred(v: f64) -> f64 {
     (v / 100.0).floor() * 100.0
 }
 
+/// 展示层取到分：让「补边 + 计划」逐位加得回腿合计。
+fn round_cents(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
 /// 小额（<¥100）保留原值，避免费用被抹成 "¥0"。
 fn fmt_money(v: f64) -> String {
     if v.abs() < 100.0 {
@@ -104,6 +207,332 @@ fn fmt_money(v: f64) -> String {
     } else {
         format!("¥{:.0}", round_hundred(v))
     }
+}
+
+/// 「今日变化」的数据：只放已经算好的数字，渲染是纯函数，便于单测锁
+/// 「价格未更新时不得打印 0.00%」这类文案契约。
+#[derive(Debug, Clone, Default)]
+pub struct DayChange {
+    pub total: f64,
+    /// 严格早于今日的最近一份总资产快照
+    pub prev_total: Option<f64>,
+    pub prev_date: Option<chrono::NaiveDate>,
+    pub legs: Vec<LegDayChange>,
+    pub prices: Vec<PriceDayChange>,
+    /// 今天被「到期未处理」归档的任务数
+    pub expired_tasks: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LegDayChange {
+    pub category_cn: String,
+    pub drift_pp: f64,
+    pub prev_drift_pp: Option<f64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PriceDayChange {
+    pub code: String,
+    pub name: String,
+    /// 最近一次记录的价格
+    pub latest: f64,
+    /// 上一次记录（严格早于今日）；None = 只有一条或今日未更新
+    pub previous: Option<f64>,
+    /// 上一次记录的价值日（没有则退回抓取日）。跨期涨跌必须标出基准日，
+    /// 否则「较上次记录 +6.74%」会被当成单日涨跌。
+    pub prev_as_of: Option<chrono::NaiveDate>,
+    /// 最近一次记录的价值日
+    pub as_of: chrono::NaiveDate,
+    /// 最近一次记录是否就是今天
+    pub updated_today: bool,
+}
+
+fn signed_money(value: f64) -> String {
+    format!(
+        "{}¥{:.2}",
+        if value >= 0.0 { "+" } else { "-" },
+        value.abs()
+    )
+}
+
+/// 「今日变化」三行：账户、腿偏离、个券价格变动；当天有任务过期时再加一行。
+///
+/// 口径纪律：
+/// - 账户与腿都对「严格早于今天」的快照，避免同日重跑拿自己比自己；
+/// - 个券只叫「价格变动」，不是「持仓收益」——涨跌与份额、成本无关；
+/// - 价格今日未更新时写「价格未更新」，**绝不**用 0.00% 冒充。
+pub fn render_day_change(change: &DayChange) -> String {
+    let mut out = String::from("【今日变化】\n");
+
+    match (change.prev_total, change.prev_date) {
+        (Some(prev), Some(date)) => {
+            let delta = change.total - prev;
+            let pct = if prev.abs() > 0.01 {
+                delta / prev * 100.0
+            } else {
+                0.0
+            };
+            out.push_str(&format!(
+                "  总资产 ¥{:.2}，较 {} ¥{:.2} {}（{}{:.2}%）\n",
+                change.total,
+                date.format("%m-%d"),
+                prev,
+                signed_money(delta),
+                if pct >= 0.0 { "+" } else { "-" },
+                pct.abs()
+            ));
+        }
+        _ => out.push_str(&format!(
+            "  总资产 ¥{:.2}（首日记录，明日起可对比）\n",
+            change.total
+        )),
+    }
+
+    if !change.legs.is_empty() {
+        let parts: Vec<String> = change
+            .legs
+            .iter()
+            .map(|leg| match leg.prev_drift_pp {
+                Some(prev) => format!(
+                    "{} {:+.1}pp（较上次 {:+.1}pp）",
+                    leg.category_cn,
+                    leg.drift_pp,
+                    leg.drift_pp - prev
+                ),
+                None => format!("{} {:+.1}pp（首次记录）", leg.category_cn, leg.drift_pp),
+            })
+            .collect();
+        out.push_str(&format!("  腿偏离（实际口径）：{}\n", parts.join("、")));
+    }
+
+    if !change.prices.is_empty() {
+        let parts: Vec<String> = change
+            .prices
+            .iter()
+            .map(|price| {
+                if !price.updated_today {
+                    format!(
+                        "{} {} 价格未更新（最近 {}）",
+                        price.code,
+                        price.name,
+                        price.as_of.format("%m-%d")
+                    )
+                } else if let Some(previous) = price.previous {
+                    if previous > 0.0 {
+                        // 跨期涨跌必须带基准日，否则会被读成单日涨跌。
+                        let span = price
+                            .prev_as_of
+                            .map(|day| {
+                                format!("{} → {}", day.format("%m-%d"), price.as_of.format("%m-%d"))
+                            })
+                            .unwrap_or_else(|| format!("至 {}", price.as_of.format("%m-%d")));
+                        format!(
+                            "{} {} {:+.2}%（{}）",
+                            price.code,
+                            price.name,
+                            (price.latest - previous) / previous * 100.0,
+                            span
+                        )
+                    } else {
+                        format!("{} {} 无基准，未计算", price.code, price.name)
+                    }
+                } else {
+                    format!("{} {} 首次记录，明日可对比", price.code, price.name)
+                }
+            })
+            .collect();
+        out.push_str(&format!(
+            "  个券价格变动（较上次记录）：{}\n",
+            parts.join("、")
+        ));
+    }
+
+    if change.expired_tasks > 0 {
+        out.push_str(&format!(
+            "  {} 条任务到期未处理，已归档为「已过期未处理」。\n",
+            change.expired_tasks
+        ));
+    }
+
+    out.push('\n');
+    out
+}
+
+/// 【本月执行】：本月定投进度、上月遗留、执行卡三块放一起。
+///
+/// 口径纪律：
+/// - 「本月」= 自然月；「已执行」只认 `type=buy`，按 `positions.category` 汇总，
+///   代码已不在持仓池的标「未归类」；
+/// - 「上月遗留待补」是**上个月**的缺口，和本月预算分两行，绝不合并成一个数；
+/// - 执行卡只管「本月 ¥500 怎么分」，补记历史（`mns buy --date`）不占本月预算。
+pub fn render_month_execution(
+    config: &AppConfig,
+    activity: &MonthActivity,
+    card: &ExecutionCard,
+) -> String {
+    let monthly = config.cashflow.monthly;
+    let mut out = String::from("【本月执行】\n");
+
+    if monthly <= 0.0 {
+        out.push_str("  未设置月投入金额：用 `mns plan --monthly <金额>` 或 `mns config cashflow.monthly <金额>` 设置。\n\n");
+        return out;
+    }
+
+    let gap = (monthly - activity.month_bought).max(0.0);
+    out.push_str(&format!(
+        "  本月（{} 月）计划 ¥{:.0} · 已执行 ¥{:.2} · 缺口 ¥{:.2}\n",
+        Local::now().month(),
+        monthly,
+        activity.month_bought,
+        gap
+    ));
+    if !activity.month_spend.is_empty() {
+        out.push_str(&format!(
+            "    本月流水按类别：{}\n",
+            spend_parts(&activity.month_spend)
+        ));
+    }
+    if activity.unclassified_spent > 0.01 {
+        out.push_str(&format!(
+            "    未归类（代码已不在持仓池）¥{:.2}\n",
+            activity.unclassified_spent
+        ));
+    }
+
+    // 上月遗留单独一行：它是上个月的缺口，不是本月预算的一部分。
+    if activity.prev_month_bought > 0.01 {
+        let prev_gap = (monthly - activity.prev_month_bought).max(0.0);
+        if prev_gap > 0.01 {
+            out.push_str(&format!(
+                "  上月（{}）计划 ¥{:.0} · 已执行 ¥{:.2} · 遗留待补 ¥{:.2}（按上月成交价用 `mns buy --date <成交日>` 补记；不进本月预算）\n",
+                activity.prev_month_label, monthly, activity.prev_month_bought, prev_gap
+            ));
+        } else {
+            out.push_str(&format!(
+                "  上月（{}）计划 ¥{:.0} · 已执行 ¥{:.2}（已超 ¥{:.2}）\n",
+                activity.prev_month_label,
+                monthly,
+                activity.prev_month_bought,
+                activity.prev_month_bought - monthly
+            ));
+        }
+        if !activity.prev_month_spend.is_empty() {
+            out.push_str(&format!(
+                "    上月流水按类别：{}\n",
+                spend_parts(&activity.prev_month_spend)
+            ));
+        }
+        if activity.prev_unclassified_spent > 0.01 {
+            out.push_str(&format!(
+                "    未归类（代码已不在持仓池）¥{:.2}\n",
+                activity.prev_unclassified_spent
+            ));
+        }
+    }
+
+    // ── 执行卡：本月 ¥500 怎么分 ──
+    out.push_str(&format!(
+        "  执行卡：预算 ¥{:.0} = min(月投 ¥{:.0}, 现金 ¥{:.2})\n",
+        card.budget, card.monthly, card.cash
+    ));
+    if card.budget + 0.01 < card.monthly {
+        out.push_str(&format!(
+            "    · 现金封顶，少投 ¥{:.2}\n",
+            card.monthly - card.budget
+        ));
+    }
+    for leg in &card.legs {
+        // 逐腿金额与明细用同一套两位小数，且「补边 + 计划」必须逐位加得回
+        // 腿合计：先各自取整再到减法会把 327.48 拆成 77.82 + 249.65。
+        let leg_total = round_cents(leg.amount);
+        let edge = round_cents(leg.edge_amount);
+        let from_plan = round_cents(leg_total - edge);
+        let action = if leg.amount > 0.01 {
+            format!("本月买入 ¥{leg_total:.2}")
+        } else {
+            "不买入".to_string()
+        };
+        let mut detail = String::new();
+        if leg.edge_amount > 0.01 {
+            detail.push_str(&format!("先补回带宽边缘 ¥{edge:.2}"));
+        }
+        if leg.plan_amount > 0.01 {
+            if !detail.is_empty() {
+                detail.push_str("，");
+            }
+            detail.push_str(&format!("剩余按计划分配 ¥{from_plan:.2}"));
+        }
+        out.push_str(&format!(
+            "  ▸ {} {:.1}%（{:+.1}pp）：{}{}\n",
+            leg.category_cn,
+            leg.actual_weight,
+            leg.drift_pp,
+            action,
+            if detail.is_empty() {
+                String::new()
+            } else {
+                format!("（{detail}）")
+            }
+        ));
+        if let Some(note) = &leg.note {
+            out.push_str(&format!("    · {}\n", cli_reason(note)));
+        }
+        // 明细与腿合计同一套取整纪律：差额落到金额最大的标的，保证相加逐位相等。
+        let item_amounts = crate::strategy::rounded_amounts(
+            &leg.items.iter().map(|item| item.amount).collect::<Vec<_>>(),
+            leg.amount,
+        );
+        for (item, amount) in leg.items.iter().zip(item_amounts) {
+            out.push_str(&format!(
+                "    · {} {} 买入 ¥{:.2}{}\n",
+                item.asset_code,
+                item.asset_name,
+                amount,
+                item.note
+                    .as_deref()
+                    .map(|n| format!("（{n}）"))
+                    .unwrap_or_default()
+            ));
+        }
+    }
+
+    if card.total_buy > 0.01 {
+        out.push_str(&format!(
+            "  合计买入 ¥{:.2}（费用前）｜预计申购费约 ¥{:.2}（按现行费率估算）\n",
+            card.total_buy,
+            card.estimated_fees(&config.costs)
+        ));
+    } else {
+        out.push_str("  合计买入 ¥0：本月执行卡没有可执行的下单。\n");
+    }
+    if let Some(note) = &card.unallocated_note {
+        out.push_str(&format!("  未分配：{}\n", note));
+    }
+    let coverage = if card.diagnostic_buy > 0.01 {
+        format!(
+            "；本月执行卡覆盖其中 ¥{:.2}，剩余缺口由后续月份定投补足",
+            card.diagnostic_covered()
+        )
+    } else {
+        String::new()
+    };
+    out.push_str(&format!(
+        "  再平衡诊断：若一次买回目标需买入 ¥{:.2}、卖出 ¥{:.2}{coverage}（不是今日执行额）\n",
+        card.diagnostic_buy, card.diagnostic_sell
+    ));
+    if let Some(note) = &card.sell_note {
+        out.push_str(&format!("  {}\n", note));
+    }
+    out.push('\n');
+    out
+}
+
+fn spend_parts(spend: &[(String, f64)]) -> String {
+    spend
+        .iter()
+        .map(|(name, amount)| format!("{} ¥{:.2}", name, amount))
+        .collect::<Vec<_>>()
+        .join("、")
 }
 
 pub fn generate_report(
@@ -120,11 +549,13 @@ pub fn generate_report(
     cash_balance: f64,
     positions: &[Position],
     plan: &RebalancePlan,
+    execution: &ExecutionCard,
     risk_warnings: &[RiskWarning],
     activity: &MonthActivity,
     price_age_days: Option<i64>,
     // C3 资产曲线的追踪起点（最早每日快照日期），None = 尚未启用
     tracking_since: Option<chrono::NaiveDate>,
+    day_change: &DayChange,
 ) -> Result<String> {
     let today = Local::now();
     let weekday = match today.weekday().num_days_from_monday() {
@@ -168,36 +599,37 @@ pub fn generate_report(
             .legs
             .iter()
             .any(|l| l.hold_reason.as_deref() == Some(NO_INSTRUMENT_REASON));
-    // 动作行用精确金额（¥{:.2}），与下方调仓明细同口径——费用是估算值，
-    // 保持 fmt_money 的取整不动；动作金额是"要执行多少钱"，必须精确。
-    let action_line = if no_executable_buy {
+    // 决策版的操作金额只认执行卡；再平衡金额只作诊断，不混进执行清单。
+    let action_line = if execution.total_buy > 0.01 {
+        if plan.total_sell > 0.01 {
+            format!(
+                "买入 ¥{:.2}（本月执行卡，预算 ¥{:.0}）；再平衡诊断另需卖出 ¥{:.2}（需你确认，不是今日执行额）",
+                execution.total_buy, execution.budget, plan.total_sell
+            )
+        } else {
+            format!(
+                "买入 ¥{:.2}（本月执行卡，预算 ¥{:.0}）",
+                execution.total_buy, execution.budget
+            )
+        }
+    } else if plan.total_sell > 0.01 {
+        format!(
+            "卖出 ¥{:.2}（再平衡诊断，需你确认，不是今日执行额）",
+            plan.total_sell
+        )
+    } else if no_executable_buy {
         if positions.is_empty() {
             "资金已就位，但标的池为空——先 `mns add <代码> <名称> <类别>` 建池".to_string()
         } else {
             "目标类别下暂无可执行标的——用 `mns add` 补齐对应类别后再执行".to_string()
         }
-    } else if plan.has_action() {
-        if plan.total_buy > 0.0 && plan.total_sell > 0.0 {
-            format!(
-                "先卖出 ¥{:.2}，再买入 ¥{:.2}（净{} ¥{:.2}）",
-                plan.total_sell,
-                plan.total_buy,
-                if plan.total_buy >= plan.total_sell {
-                    "买入"
-                } else {
-                    "卖出"
-                },
-                (plan.total_buy - plan.total_sell).abs()
-            )
-        } else if plan.total_buy > 0.0 {
-            format!("买入 ¥{:.2}", plan.total_buy)
-        } else {
-            format!("卖出 ¥{:.2}", plan.total_sell)
-        }
     } else {
         match &no_action {
             // “纪律正常运转”只留给真正的带宽内不动；空账户/规则阻塞是另一回事
-            NoAction::InBand => "本周无需操作——这是纪律正常运转的状态".to_string(),
+            NoAction::InBand => execution
+                .unallocated_note
+                .clone()
+                .unwrap_or_else(|| "本周无需操作——这是纪律正常运转的状态".to_string()),
             NoAction::EmptyAccount => "本周无法给出操作建议——账户暂无资金".to_string(),
             NoAction::Blocked(_) => "本周暂不操作（受最小交易额 / 持有期等规则限制）".to_string(),
         }
@@ -213,6 +645,11 @@ pub fn generate_report(
         format!(
             "情绪 {}（{:.0} 分），目标风险仓位 {:.0}%——暂无可执行标的，建池后下个决策日即可执行",
             rating, score, plan.target_risk_weight
+        )
+    } else if execution.total_buy > 0.01 {
+        format!(
+            "情绪 {}（{:.0} 分），目标风险仓位 {:.0}%，当前 {:.0}%；本月定投先补超带腿，再按计划分配",
+            rating, score, plan.target_risk_weight, plan.current_risk_weight
         )
     } else if plan.has_action() {
         format!(
@@ -252,7 +689,17 @@ pub fn generate_report(
         }
     };
 
-    let fee_line = if no_executable_buy {
+    let fee_line = if execution.total_buy > 0.01 {
+        let exec_fees = execution.total_buy * config.costs.buy_rate();
+        if exec_fees < 1.0 {
+            "预计费用：¥0（本月执行卡金额很小）".to_string()
+        } else {
+            format!(
+                "预计费用：约 {}（本月执行卡买入，按现行费率估算）",
+                fmt_money(exec_fees)
+            )
+        }
+    } else if no_executable_buy {
         "预计费用：—（无可执行标的）".to_string()
     } else if fees < 1.0 {
         "预计费用：¥0（本次无需交易）".to_string()
@@ -436,8 +883,12 @@ pub fn generate_report(
         report.push('\n');
     }
 
-    // ── 调仓计划（目标仓位 + 偏离带） ──
-    report.push_str("【调仓计划】\n");
+    report.push_str(&render_day_change(day_change));
+
+    // ── 再平衡诊断（目标仓位 + 偏离带） ──
+    report.push_str(
+        "【再平衡诊断】（若一次买回目标所需，不是今日执行额；本月实际执行见【本月执行】）\n",
+    );
     report.push_str(&format!(
         "  风险资产目标 {:.1}%  当前 {:.1}%  偏离 {:+.1}pp\n",
         plan.target_risk_weight,
@@ -464,7 +915,7 @@ pub fn generate_report(
         Cell::new("目标"),
         Cell::new("当前"),
         Cell::new("偏离"),
-        Cell::new("建议"),
+        Cell::new("诊断"),
     ]);
     for leg in &plan.legs {
         let action = if leg.amount > 0.0 {
@@ -503,18 +954,19 @@ pub fn generate_report(
         if let Some(reason) = &leg.hold_reason {
             report.push_str(&format!("    · {}\n", cli_reason(reason)));
         }
-        for item in &leg.items {
-            let verb = if item.amount >= 0.0 {
-                "买入"
-            } else {
-                "卖出"
-            };
+        // 诊断清单也遵守同一取整纪律，避免人类拿计算器加出 1 分钱差。
+        let item_amounts = crate::strategy::rounded_amounts(
+            &leg.items.iter().map(|item| item.amount).collect::<Vec<_>>(),
+            leg.amount,
+        );
+        for (item, amount) in leg.items.iter().zip(item_amounts) {
+            let verb = if amount >= 0.0 { "买入" } else { "卖出" };
             report.push_str(&format!(
                 "    · {} ({}): {} ¥{:.2}{}\n",
                 item.asset_code,
                 item.asset_name,
                 verb,
-                item.amount.abs(),
+                amount.abs(),
                 item.note
                     .as_ref()
                     .map(|n| format!("  [{}]", n))
@@ -524,7 +976,9 @@ pub fn generate_report(
     }
     report.push('\n');
 
-    report.push_str("【净操作指引】\n");
+    report.push_str(&render_month_execution(config, activity, execution));
+
+    report.push_str("【再平衡净额（诊断）】\n");
     if plan.has_action() {
         report.push_str(&format!(
             "  {} ¥{:.2}（买入 ¥{:.2} - 卖出 ¥{:.2}）\n",
@@ -699,9 +1153,12 @@ pub fn generate_observation_report(
     signal: &crate::signal::DecisionSignal,
     cash_balance: f64,
     positions: &[Position],
+    execution: &ExecutionCard,
+    activity: &MonthActivity,
     price_age_days: Option<i64>,
     // C3 资产曲线的追踪起点（最早每日快照日期），None = 尚未启用
     tracking_since: Option<chrono::NaiveDate>,
+    day_change: &DayChange,
 ) -> Result<String> {
     let today = Local::now();
     let weekday = match today.weekday().num_days_from_monday() {
@@ -777,6 +1234,9 @@ pub fn generate_observation_report(
         signal.smoothed_zone, signal.smoothed_score
     ));
 
+    // 观察日不给买卖建议，但本月定投与执行卡是纪律事实，照常披露。
+    report.push_str(&render_month_execution(config, activity, execution));
+
     report.push_str("【市场情绪】\n");
     report.push_str(&format!(
         "  CNN 恐贪指数(今日): {:.2} ({})\n",
@@ -839,6 +1299,8 @@ pub fn generate_observation_report(
         ));
     }
     report.push('\n');
+
+    report.push_str(&render_day_change(day_change));
 
     let dw = config.rebalance.decision_weekday;
     if dw >= 1 && dw <= 7 {
@@ -911,6 +1373,8 @@ mod tests {
             target_weight: 50.0,
             current_weight: 0.0,
             drift_pp: -50.0,
+            actual_weight: 0.0,
+            actual_drift_pp: -50.0,
             amount: 0.0,
             hold_reason: reason.map(|s| s.to_string()),
             items: Vec::new(),
@@ -922,6 +1386,7 @@ mod tests {
             100_000.0,
             vec![leg("us_stocks", Some("偏离 +2.0pp 在带宽 ±4.0pp 内"))],
         );
+        let execution = execution_for(&p);
         generate_report(
             config,
             50.0,
@@ -936,12 +1401,29 @@ mod tests {
             100_000.0,
             &[],
             &p,
+            &execution,
             &[],
             &MonthActivity::default(),
             None,
             None,
+            &DayChange::default(),
         )
         .unwrap()
+    }
+
+    /// 测试用执行卡：金额沿用传入的再平衡计划，只锁报告接线，不重算策略。
+    fn execution_for(p: &RebalancePlan) -> ExecutionCard {
+        ExecutionCard {
+            monthly: p.total_buy.max(0.0),
+            budget: p.total_buy.max(0.0),
+            cash: p.cash_balance,
+            total_assets: p.total_assets,
+            band_pp: p.band_pp,
+            total_buy: p.total_buy.max(0.0),
+            diagnostic_buy: p.total_buy,
+            diagnostic_sell: p.total_sell,
+            ..ExecutionCard::default()
+        }
     }
 
     #[test]
@@ -957,11 +1439,116 @@ mod tests {
     }
 
     #[test]
+    fn 执行卡逐腿金额与补边计划逐位相加() {
+        // 报告、CLI、GUI 同源；展示层取到分，且「补边 + 计划」必须加得回腿合计，
+        // 不能出现 327.48 = 77.82 + 249.65 这种少一分的账。
+        let mut config = AppConfig::default_config();
+        config.cashflow.monthly = 500.0;
+        let card = ExecutionCard {
+            monthly: 500.0,
+            budget: 500.0,
+            cash: 2660.60,
+            total_assets: 9691.86,
+            band_pp: 6.0,
+            total_buy: 327.48,
+            legs: vec![crate::strategy::ExecutionLeg {
+                category: "us_stocks".to_owned(),
+                category_cn: "美股".to_owned(),
+                target_weight: 37.4,
+                actual_weight: 30.6,
+                drift_pp: -6.8,
+                amount: 327.48,
+                edge_amount: 77.82,
+                plan_amount: 249.66,
+                items: vec![
+                    crate::strategy::LegItem {
+                        asset_code: "018966".to_owned(),
+                        asset_name: "汇添富纳斯达克100ETF".to_owned(),
+                        amount: 165.26,
+                        note: None,
+                        holding_days: None,
+                    },
+                    crate::strategy::LegItem {
+                        asset_code: "539001".to_owned(),
+                        asset_name: "建信纳斯达克100ETF".to_owned(),
+                        amount: 162.21,
+                        note: None,
+                        holding_days: None,
+                    },
+                ],
+                note: None,
+            }],
+            ..ExecutionCard::default()
+        };
+        let out = render_month_execution(&config, &MonthActivity::default(), &card);
+        assert!(
+            out.contains("本月买入 ¥327.48（先补回带宽边缘 ¥77.82，剩余按计划分配 ¥249.66）"),
+            "{out}"
+        );
+        // 独立四舍五入会得到 165.26 + 162.21 = 327.47；差额必须落到最大一只。
+        assert!(
+            out.contains("018966 汇添富纳斯达克100ETF 买入 ¥165.27"),
+            "{out}"
+        );
+        assert!(
+            out.contains("539001 建信纳斯达克100ETF 买入 ¥162.21"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn 再平衡诊断文案自己能说清是什么() {
+        // 人类看不懂「再平衡 ¥659.34 仅诊断」：必须回答「这是什么 / 本月
+        // 补了多少 / 剩下怎么办」。这段文案是验收口径，改措辞先改这里。
+        let mut config = AppConfig::default_config();
+        config.cashflow.monthly = 500.0;
+        let card = ExecutionCard {
+            monthly: 500.0,
+            budget: 500.0,
+            cash: 2660.60,
+            total_assets: 9691.86,
+            band_pp: 6.0,
+            total_buy: 327.48,
+            diagnostic_buy: 659.34,
+            diagnostic_sell: 0.0,
+            legs: vec![crate::strategy::ExecutionLeg {
+                category: "us_stocks".to_owned(),
+                category_cn: "美股".to_owned(),
+                target_weight: 37.4,
+                actual_weight: 30.6,
+                drift_pp: -6.8,
+                amount: 327.48,
+                edge_amount: 77.82,
+                plan_amount: 249.66,
+                items: Vec::new(),
+                note: None,
+            }],
+            ..ExecutionCard::default()
+        };
+        let out = render_month_execution(&config, &MonthActivity::default(), &card);
+        assert!(out.contains("若一次买回目标需买入 ¥659.34"), "{out}");
+        assert!(out.contains("本月执行卡覆盖其中 ¥327.48"), "{out}");
+        assert!(out.contains("剩余缺口由后续月份定投补足"), "{out}");
+        assert!(out.contains("不是今日执行额"), "{out}");
+    }
+
+    #[test]
     fn 观察版报告也应包含口径披露() {
         let c = AppConfig::default_config();
         let hist = crate::signal::ScoreHistory::new();
         let s = crate::signal::compute(&c, 50.0, &hist, chrono::Local::now().date_naive());
-        let r = generate_observation_report(&c, &s, 0.0, &[], None, None).unwrap();
+        let r = generate_observation_report(
+            &c,
+            &s,
+            0.0,
+            &[],
+            &ExecutionCard::default(),
+            &MonthActivity::default(),
+            None,
+            None,
+            &DayChange::default(),
+        )
+        .unwrap();
         assert!(r.contains("【口径披露】"));
     }
 
@@ -972,7 +1559,18 @@ mod tests {
         let c = AppConfig::default_config();
         let hist = crate::signal::ScoreHistory::new();
         let s = crate::signal::compute(&c, 50.0, &hist, chrono::Local::now().date_naive());
-        let r = generate_observation_report(&c, &s, 0.0, &[], None, None).unwrap();
+        let r = generate_observation_report(
+            &c,
+            &s,
+            0.0,
+            &[],
+            &ExecutionCard::default(),
+            &MonthActivity::default(),
+            None,
+            None,
+            &DayChange::default(),
+        )
+        .unwrap();
         let want = format!(
             "中性档目标 {:.0}% · 今日{}档（{:.1} 分）目标 {:.0}%",
             c.effective_neutral_weight(),
@@ -1025,10 +1623,12 @@ mod tests {
             100_000.0,
             &[],
             &p,
+            &execution_for(&p),
             &[],
             &MonthActivity::default(),
             None,
             None,
+            &DayChange::default(),
         )
         .unwrap();
         // 70% + 691/100000 = 70.7%，离 83% 还差 12.3pp
@@ -1070,10 +1670,12 @@ mod tests {
             100_000.0,
             &[],
             &p,
+            &execution_for(&p),
             &[],
             &MonthActivity::default(),
             None,
             None,
+            &DayChange::default(),
         )
         .unwrap();
         assert!(
@@ -1108,10 +1710,12 @@ mod tests {
             100_000.0,
             &[],
             &p,
+            &execution_for(&p),
             &[],
             &MonthActivity::default(),
             None,
             None,
+            &DayChange::default(),
         )
         .unwrap();
         assert!(report.contains("1. 操作：卖出 ¥2202.00"));
@@ -1141,10 +1745,12 @@ mod tests {
             100_000.0,
             &[], // 空标的池
             &p,
+            &execution_for(&p),
             &[],
             &MonthActivity::default(),
             None,
             None,
+            &DayChange::default(),
         )
         .unwrap();
         let action = report
@@ -1201,10 +1807,12 @@ mod tests {
             100_000.0,
             &positions,
             &p,
+            &execution_for(&p),
             &[],
             &MonthActivity::default(),
             None,
             None,
+            &DayChange::default(),
         )
         .unwrap();
         let action = report
@@ -1260,10 +1868,12 @@ mod tests {
             100_000.0,
             &positions,
             &p,
+            &execution_for(&p),
             &[],
             &MonthActivity::default(),
             None,
             None,
+            &DayChange::default(),
         )
         .unwrap();
         let action = report
@@ -1313,10 +1923,12 @@ mod tests {
             100_000.0,
             &[],
             &p,
+            &execution_for(&p),
             &[],
             &MonthActivity::default(),
             None,
             Some(since),
+            &DayChange::default(),
         )
         .unwrap();
         assert!(
@@ -1337,16 +1949,36 @@ mod tests {
             samples_used: 3,
             note: String::new(),
         };
-        let obs = generate_observation_report(&config, &signal, 100_000.0, &[], None, Some(since))
-            .unwrap();
+        let obs = generate_observation_report(
+            &config,
+            &signal,
+            100_000.0,
+            &[],
+            &ExecutionCard::default(),
+            &MonthActivity::default(),
+            None,
+            Some(since),
+            &DayChange::default(),
+        )
+        .unwrap();
         assert!(
             obs.contains("资产曲线自 2026-01-05 起每日追踪"),
             "观察报告的账户概览应披露追踪起点"
         );
 
         // 未启用（None）时不出现说明
-        let obs2 =
-            generate_observation_report(&config, &signal, 100_000.0, &[], None, None).unwrap();
+        let obs2 = generate_observation_report(
+            &config,
+            &signal,
+            100_000.0,
+            &[],
+            &ExecutionCard::default(),
+            &MonthActivity::default(),
+            None,
+            None,
+            &DayChange::default(),
+        )
+        .unwrap();
         assert!(!obs2.contains("资产曲线自"), "未启用追踪时不应有该说明");
     }
 
@@ -1425,5 +2057,74 @@ mod tests {
             }
             _ => panic!("应识别为规则阻塞"),
         }
+    }
+
+    #[test]
+    fn 今日变化价格未更新时绝不打印零涨跌() {
+        let change = DayChange {
+            total: 9_691.86,
+            prev_total: Some(9_500.0),
+            prev_date: Some(chrono::NaiveDate::from_ymd_opt(2026, 12, 7).unwrap()),
+            legs: vec![LegDayChange {
+                category_cn: "美股".into(),
+                drift_pp: -6.8,
+                prev_drift_pp: Some(-5.6),
+            }],
+            prices: vec![
+                PriceDayChange {
+                    code: "007605".into(),
+                    name: "嘉实沪深300红利低波".into(),
+                    latest: 1.3343,
+                    previous: Some(1.3238),
+                    prev_as_of: Some(chrono::NaiveDate::from_ymd_opt(2026, 12, 1).unwrap()),
+                    as_of: chrono::NaiveDate::from_ymd_opt(2026, 12, 8).unwrap(),
+                    updated_today: true,
+                },
+                PriceDayChange {
+                    code: "018966".into(),
+                    name: "汇添富纳斯达克100ETF".into(),
+                    latest: 1.5,
+                    previous: None,
+                    prev_as_of: None,
+                    as_of: chrono::NaiveDate::from_ymd_opt(2026, 12, 4).unwrap(),
+                    updated_today: false,
+                },
+            ],
+            expired_tasks: 1,
+        };
+        let text = render_day_change(&change);
+        assert!(text.contains("【今日变化】"));
+        assert!(text.contains("较 12-07"), "账户变化应带上次日期：\n{text}");
+        assert!(
+            text.contains("美股 -6.8pp（较上次 -1.2pp）"),
+            "腿偏离应给出与上次的差：\n{text}"
+        );
+        assert!(
+            text.contains("007605 嘉实沪深300红利低波 +0.79%（12-01 → 12-08）"),
+            "跨期涨跌必须标出基准日，不能当成单日涨跌：\n{text}"
+        );
+        assert!(
+            text.contains("018966 汇添富纳斯达克100ETF 价格未更新（最近 12-04）"),
+            "未更新的价格必须写「价格未更新」，不能编 0.00%：\n{text}"
+        );
+        assert!(
+            !text.contains("+0.00%") && !text.contains("-0.00%") && !text.contains("0.00%"),
+            "任何情况下都不得出现 0.00% 假涨跌：\n{text}"
+        );
+        assert!(
+            text.contains("1 条任务到期未处理"),
+            "过期任务应在变化区出现一次：\n{text}"
+        );
+    }
+
+    #[test]
+    fn 今日变化首日不假装有对比() {
+        let change = DayChange {
+            total: 1_000.0,
+            ..DayChange::default()
+        };
+        let text = render_day_change(&change);
+        assert!(text.contains("首日记录，明日起可对比"), "{text}");
+        assert!(!text.contains("较 "), "无历史时不能编造「较上次」：{text}");
     }
 }

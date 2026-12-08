@@ -4,7 +4,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::StyledExt;
 use gpui_kit::*;
 
-use crate::app::{RebalanceView, Snapshot};
+use crate::app::{ExecutionView, Snapshot};
 use crate::gui::chart;
 use crate::gui::components::*;
 use crate::gui::help_links;
@@ -344,39 +344,36 @@ fn allocation_card(data: &Snapshot) -> Div {
 /// 数据）时返回 None，由调用方给空态。
 fn weekly_conclusion(
     decision_day: bool,
-    rebalance: Option<&RebalanceView>,
+    execution: Option<&ExecutionView>,
     next_day: Option<NaiveDate>,
     decision_weekday: u32,
 ) -> Option<(&'static str, Tone, Vec<String>)> {
-    let rebal = rebalance?;
+    let card = execution?;
     let (headline, tone, detail) = if decision_day {
-        if rebal.has_orders() {
-            let mut lines: Vec<String> = rebal
+        if card.has_orders() {
+            let mut lines: Vec<String> = card
                 .legs
                 .iter()
                 .filter(|leg| leg.amount.abs() >= 1.0)
                 .map(|leg| {
-                    if leg.amount > 0.0 {
-                        format!(
-                            "{}腿低配 {:.1}pp，建议补 {}",
-                            leg.category_cn,
-                            -leg.drift_pp,
-                            money(leg.amount)
-                        )
+                    // 措辞与计划页/报告一致：低配/超配，非专业用户不需要换算正负号。
+                    let direction = if leg.drift_pp < 0.0 {
+                        "低配"
                     } else {
-                        format!(
-                            "{}腿超配 {:.1}pp，建议减 {}",
-                            leg.category_cn,
-                            leg.drift_pp,
-                            money(-leg.amount)
-                        )
-                    }
+                        "超配"
+                    };
+                    format!(
+                        "{}腿{} {:.1}pp，本月买入 {}",
+                        leg.category_cn,
+                        direction,
+                        leg.drift_pp.abs(),
+                        money(leg.amount)
+                    )
                 })
                 .collect();
             // 部分腿买不到：金额已被引擎清零，但用户需要知道这条腿为什么没被安排。
-            // 只披露「无可买标的」这一种，带宽内/低金额不占版面（最多 2 条：
-            // 三条腿里至少有一条可执行，否则会走下面的无订单分支）。
-            for leg in rebal.legs.iter().filter(|leg| {
+            // 只披露「无可买标的」这一种，带宽内/低金额不占版面（最多 2 条）。
+            for leg in card.legs.iter().filter(|leg| {
                 leg.amount.abs() < 1.0
                     && leg.hold_reason.as_deref() == Some(crate::strategy::NO_INSTRUMENT_REASON)
             }) {
@@ -386,16 +383,23 @@ fn weekly_conclusion(
                     crate::gui::hold_reason_text(crate::strategy::NO_INSTRUMENT_REASON)
                 ));
             }
-            if rebal.cash_constrained {
-                lines.push("现金不足，买入金额已按可用资金缩减".to_owned());
+            if card.cash_shortfall > 0.01 && lines.len() < 3 {
+                lines.push(format!(
+                    "现金不足：执行卡按可用现金 {} 封顶",
+                    money(card.budget)
+                ));
+            }
+            if let Some(note) = &card.unallocated_note {
+                if lines.len() < 3 {
+                    lines.push(note.clone());
+                }
             }
             ("本周操作", Tone::Accent, lines)
         } else {
-            // 决策日无订单：如实给出每条腿不动的原因（带宽内/低于
-            // 最小交易额/持有期未满），而不是笼统一句"没问题"。
-            // 三条腿原因相同时去重（例如都没标的），避免同一句话抄三遍。
+            // 决策日无订单：如实给出每条腿不动的原因（带宽内/已到位/缺标的），
+            // 而不是笼统一句"没问题"。三条腿原因相同时去重，避免同一句话抄三遍。
             let mut lines: Vec<String> = Vec::new();
-            for leg in &rebal.legs {
+            for leg in &card.legs {
                 let Some(reason) = &leg.hold_reason else {
                     continue;
                 };
@@ -408,7 +412,7 @@ fn weekly_conclusion(
                     .iter()
                     .all(|line| line == crate::strategy::NO_INSTRUMENT_REASON);
             let lines = if lines.is_empty() {
-                vec!["偏离都在带宽内，无需操作".to_owned()]
+                vec!["偏离都在带宽内，本月执行卡没有可下单的金额".to_owned()]
             } else if all_no_instrument {
                 // 与 `mns report` 建池引导同口径：不报金额，只给下一步。
                 vec![
@@ -433,7 +437,7 @@ fn weekly_conclusion(
             ),
             None => "每天都是决策日".to_owned(),
         };
-        let drift_line = rebal
+        let drift_line = card
             .legs
             .iter()
             .max_by(|a, b| {
@@ -443,7 +447,7 @@ fn weekly_conclusion(
                     .unwrap_or(std::cmp::Ordering::Equal)
             })
             .map(|leg| {
-                if leg.drift_pp.abs() > rebal.band_pp {
+                if leg.drift_pp.abs() > card.band_pp {
                     // 措辞与决策日分支一致：低配/超配，非专业用户不需要换算正负号。
                     let direction = if leg.drift_pp < 0.0 {
                         "低配"
@@ -476,6 +480,9 @@ fn weekly_conclusion(
 /// 资产曲线还能在 720 首屏露出标题。
 fn conclusion_card(data: &Snapshot, cx: &mut Context<AppShell>) -> Div {
     // 比通用卡片再紧一档：这张卡要在 720 首屏里和 hero、四连指标卡共存。
+    // 标题栏只放 pill（观察日/决策日），不放金额。标题栏是 12.5px 的限定
+    // 词位置，塞「本月买多少 / 离目标差多少」会压垮标题行，还会和右列
+    // 明细、观察日的「本周不操作」互相打架；那些数字属于计划页与报告。
     let card = card_pad()
         .p(px(18.))
         .gap(px(12.))
@@ -489,7 +496,7 @@ fn conclusion_card(data: &Snapshot, cx: &mut Context<AppShell>) -> Div {
     };
     let conclusion = weekly_conclusion(
         signal.decision_day,
-        data.rebalance.as_ref(),
+        data.execution.as_ref(),
         data.next_decision_day,
         data.config.decision_weekday,
     );
@@ -639,9 +646,10 @@ fn conclusion_empty(icon: IconName, title: &'static str, body: &'static str) -> 
 /// 目标风险仓位（%）。有再平衡结论时用它的目标值，否则退回当前仓位，
 /// 保证卡片在没有结论数据时也不显示空数字。
 fn rebal_target_risk(data: &Snapshot) -> f64 {
-    data.rebalance
+    data.execution
         .as_ref()
         .map(|r| r.target_risk_pct)
+        .or_else(|| data.rebalance.as_ref().map(|r| r.target_risk_pct))
         .unwrap_or_else(|| data.risk_weight_pct())
 }
 
@@ -1012,20 +1020,34 @@ fn skeleton() -> Div {
 #[cfg(test)]
 mod tests {
     use super::weekly_conclusion;
-    use crate::app::{LegView, RebalanceView};
+    use crate::app::{ExecutionView, LegView};
     use crate::gui::components::Tone;
     use chrono::NaiveDate;
 
-    fn rebalance(drifts: [f64; 3], amounts: [f64; 3], band: f64) -> RebalanceView {
+    fn execution(drifts: [f64; 3], amounts: [f64; 3], band: f64) -> ExecutionView {
         let categories = ["美股", "A股", "逆周期"];
-        RebalanceView {
+        ExecutionView {
+            monthly: amounts.iter().sum::<f64>().max(0.0),
+            budget: amounts.iter().sum::<f64>().max(0.0),
+            cash: 10_000.0,
+            total_assets: 100_000.0,
+            band_pp: band,
             score: 50.0,
             target_risk_pct: 84.0,
             current_risk_pct: 70.0,
-            band_pp: band,
             total_buy: amounts.iter().sum(),
-            total_sell: 0.0,
-            cash_constrained: false,
+            estimated_fees: 0.0,
+            unallocated: 0.0,
+            unallocated_note: None,
+            cash_shortfall: 0.0,
+            diagnostic_buy: amounts.iter().sum(),
+            diagnostic_sell: 0.0,
+            sell_note: None,
+            month_bought: 0.0,
+            month_gap: 0.0,
+            prev_month_label: String::new(),
+            prev_month_bought: 0.0,
+            prev_month_gap: 0.0,
             legs: categories
                 .iter()
                 .enumerate()
@@ -1048,15 +1070,15 @@ mod tests {
 
     #[test]
     fn 决策日有订单时给操作结论与金额() {
-        let rebal = rebalance([-6.2, 0.5, 0.0], [1180.0, 0.0, 0.0], 4.0);
+        let card = execution([-6.2, 0.5, 0.0], [1180.0, 0.0, 0.0], 4.0);
         let (headline, tone, lines) =
-            weekly_conclusion(true, Some(&rebal), None, 5).expect("有再平衡数据必有结论");
+            weekly_conclusion(true, Some(&card), None, 5).expect("有再平衡数据必有结论");
         assert_eq!(headline, "本周操作");
         assert!(matches!(tone, Tone::Accent));
         assert!(
             lines
                 .iter()
-                .any(|l| l.contains("美股腿低配 6.2pp") && l.contains("补")),
+                .any(|l| l.contains("美股腿低配 6.2pp") && l.contains("本月买入")),
             "{lines:?}"
         );
         // 带宽内的腿不进结论行
@@ -1071,9 +1093,9 @@ mod tests {
     fn 决策日部分腿缺标的时披露原因且不报该腿金额() {
         // 引擎已把缺标的的腿清零（2026-11-11 修正），卡面不能再给它编一条
         // "建议补 ¥X"，但也不能装作这条腿不存在——用户需要知道下一步做什么。
-        let mut rebal = rebalance([-6.2, -3.0, -16.6], [1180.0, 900.0, 0.0], 4.0);
-        rebal.legs[2].hold_reason = Some(crate::strategy::NO_INSTRUMENT_REASON.to_owned());
-        let (headline, _, lines) = weekly_conclusion(true, Some(&rebal), None, 5).unwrap();
+        let mut card = execution([-6.2, -3.0, -16.6], [1180.0, 900.0, 0.0], 4.0);
+        card.legs[2].hold_reason = Some(crate::strategy::NO_INSTRUMENT_REASON.to_owned());
+        let (headline, _, lines) = weekly_conclusion(true, Some(&card), None, 5).unwrap();
         assert_eq!(headline, "本周操作");
         assert!(
             lines
@@ -1084,7 +1106,7 @@ mod tests {
         assert!(
             !lines
                 .iter()
-                .any(|l| l.contains("逆周期") && l.contains("建议补")),
+                .any(|l| l.contains("逆周期") && l.contains("本月买入")),
             "缺标的的腿不得报金额: {lines:?}"
         );
         // 三条腿里两条有金额、一条缺标的 → 三行封顶，卡高不变。
@@ -1093,11 +1115,11 @@ mod tests {
 
     #[test]
     fn 决策日全腿缺标的时给两句引导且不报金额() {
-        let mut rebal = rebalance([-6.2, -3.0, -16.6], [0.0, 0.0, 0.0], 4.0);
-        for leg in &mut rebal.legs {
+        let mut card = execution([-6.2, -3.0, -16.6], [0.0, 0.0, 0.0], 4.0);
+        for leg in &mut card.legs {
             leg.hold_reason = Some(crate::strategy::NO_INSTRUMENT_REASON.to_owned());
         }
-        let (headline, tone, lines) = weekly_conclusion(true, Some(&rebal), None, 5).unwrap();
+        let (headline, tone, lines) = weekly_conclusion(true, Some(&card), None, 5).unwrap();
         assert_eq!(headline, "本周不操作");
         assert!(matches!(tone, Tone::Muted));
         assert_eq!(lines.len(), 2, "同一句原因不应抄三遍: {lines:?}");
@@ -1109,15 +1131,15 @@ mod tests {
         );
         assert!(lines[1].contains("建池后下个决策日执行"));
         assert!(
-            !lines.iter().any(|l| l.contains("建议补")),
+            !lines.iter().any(|l| l.contains("本月买入")),
             "无可执行标的时不得报金额: {lines:?}"
         );
     }
 
     #[test]
     fn 决策日无订单时如实给出不动原因() {
-        let rebal = rebalance([0.5, -1.0, 0.0], [0.0, 0.0, 0.0], 4.0);
-        let (headline, _, lines) = weekly_conclusion(true, Some(&rebal), None, 5).unwrap();
+        let card = execution([0.5, -1.0, 0.0], [0.0, 0.0, 0.0], 4.0);
+        let (headline, _, lines) = weekly_conclusion(true, Some(&card), None, 5).unwrap();
         assert_eq!(headline, "本周不操作");
         assert!(
             lines.iter().any(|l| l.contains("不动原因")),
@@ -1127,14 +1149,14 @@ mod tests {
 
     #[test]
     fn 非决策日永远先说不操作且金额不可执行() {
-        let rebal = rebalance([-6.2, 0.5, 0.0], [1180.0, 0.0, 0.0], 4.0);
+        let card = execution([-6.2, 0.5, 0.0], [1180.0, 0.0, 0.0], 4.0);
         let friday = NaiveDate::from_ymd_opt(2026, 11, 13).unwrap();
-        let (headline, _, lines) = weekly_conclusion(false, Some(&rebal), Some(friday), 5).unwrap();
+        let (headline, _, lines) = weekly_conclusion(false, Some(&card), Some(friday), 5).unwrap();
         assert_eq!(headline, "本周不操作");
         assert!(
             !lines
                 .iter()
-                .any(|l| l.contains("建议补") || l.contains("建议减")),
+                .any(|l| l.contains("本月买入") || l.contains("建议减")),
             "非决策日不得出现可执行金额建议: {lines:?}"
         );
         assert!(
@@ -1152,8 +1174,8 @@ mod tests {
 
     #[test]
     fn 非决策日带内偏离给确定感() {
-        let rebal = rebalance([1.2, -0.5, 0.0], [0.0, 0.0, 0.0], 4.0);
-        let (_, _, lines) = weekly_conclusion(false, Some(&rebal), None, 0).unwrap();
+        let card = execution([1.2, -0.5, 0.0], [0.0, 0.0, 0.0], 4.0);
+        let (_, _, lines) = weekly_conclusion(false, Some(&card), None, 0).unwrap();
         assert!(lines.iter().any(|l| l.contains("目前偏离都在带宽内")));
         // decision_weekday = 0（每天决策）时不应出现"下次决策日"
         assert!(!lines.iter().any(|l| l.contains("下次决策日")));
@@ -1166,9 +1188,9 @@ mod tests {
 
     #[test]
     fn 现金不足时结论必须披露缩减() {
-        let mut rebal = rebalance([-6.2, 0.5, 0.0], [1180.0, 0.0, 0.0], 4.0);
-        rebal.cash_constrained = true;
-        let (_, _, lines) = weekly_conclusion(true, Some(&rebal), None, 5).unwrap();
+        let mut card = execution([-6.2, 0.5, 0.0], [1180.0, 0.0, 0.0], 4.0);
+        card.cash_shortfall = 100.0;
+        let (_, _, lines) = weekly_conclusion(true, Some(&card), None, 5).unwrap();
         assert!(lines.iter().any(|l| l.contains("现金不足")));
     }
 

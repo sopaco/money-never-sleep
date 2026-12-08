@@ -94,6 +94,12 @@ const REVIEW_CLI_TIMEOUT: Duration = Duration::from_secs(180);
 const AGENT_INIT_CHAT_QUIET_HOURS: i64 = 2;
 const AGENT_INIT_SPEAK_QUIET_HOURS: i64 = 1;
 
+/// 账户状态没变时，agent 主动开口的最短间隔（天）。
+///
+/// 「没变」= 总资产相对变动 <0.5% 且没有腿跨出带宽。状态下不变时每天换
+/// 一句话提醒同一件事只是噪音；账户真的变了（金额或跨带）不受这条限制。
+const AGENT_INIT_SAME_STATE_DAYS: i64 = 3;
+
 /// 一句提问最多引用几份巡检报告，以及每份塞进上下文的上限。
 const MAX_REFERENCES: usize = 3;
 const MAX_REFERENCE_CHARS: usize = 6_000;
@@ -421,6 +427,15 @@ async fn wake(
     source: WakeSource,
     bg: &Background<'_>,
 ) {
+    // 每次唤醒先做一次内存级过期检查：不产生通知，只把到期 24h 未处理的
+    // 任务归档，保证「巡检当天」能看到并只看到一次。文件 IO + flock 放
+    // 阻塞线程池，不占 select 循环。
+    if let Err(error) =
+        tokio::task::spawn_blocking(|| orchestrator::expire_tasks(Local::now())).await
+    {
+        eprintln!("mns-butlerd: 过期任务检查任务失败：{error}");
+    }
+
     // 每日巡检不是「确定性判定」：它要主动跑一遍复盘，有自己的结果投递。
     // 拦住它，别让下面的内核把「今天是巡检日」误当成一句可说的话。
     if let WakeSource::DailyReview { id } = &source {
@@ -854,6 +869,7 @@ async fn deliver_radar(
 
     // 只在锁内做「读-判定-记账」，锁不跨 await。
     let mut chosen: Option<SpeakCandidate> = None;
+    let mut suppressed: Vec<radar::SuppressedEvent> = Vec::new();
     {
         let _guard = writer_lock();
         let mut butler = match Butler::load() {
@@ -863,22 +879,66 @@ async fn deliver_radar(
                 return;
             }
         };
-        let rows = radar::candidates(now, &config, &butler.state.policy, &butler.state.ledger);
-        if rows.is_empty() {
+        let rows = radar::candidates_with_suppressed(
+            now,
+            &config,
+            &butler.state.policy,
+            &butler.state.ledger,
+        );
+        if rows.candidates.is_empty() && rows.suppressed.is_empty() {
             return;
         }
-        match schedule::decide(&rows, now, &butler.state.policy, &butler.state.ledger) {
+        match schedule::decide(
+            &rows.candidates,
+            now,
+            &butler.state.policy,
+            &butler.state.ledger,
+        ) {
             SpeakDecision::Speak(candidate) => {
                 butler.state.ledger.record(now, &candidate);
-                butler.state.ledger.trim(now, 30);
-                if let Err(error) = butler.save_state() {
-                    eprintln!("mns-butlerd: 雷达账本保存失败：{error:#}");
-                }
                 chosen = Some(candidate);
             }
             SpeakDecision::Silent(reason) => {
                 eprintln!("mns-butlerd: 雷达本轮沉默：{}", reason.label());
+                // 有候选却被额度/静音/去重拦下：写进审计，不静默丢。
+                let cutoff = now - chrono::Duration::hours(radar::MARKET_TOPIC_GAP_HOURS);
+                for candidate in &rows.candidates {
+                    let key = format!("suppressed:{}", candidate.trigger);
+                    if !butler.state.ledger.suppressed_about(&key, cutoff) {
+                        butler
+                            .state
+                            .ledger
+                            .record_suppressed(now, &key, candidate.reason);
+                        suppressed.push(radar::SuppressedEvent {
+                            candidate: candidate.clone(),
+                            detail: format!("本轮开口被拦下：{}", reason.label()),
+                        });
+                    }
+                }
             }
+        }
+        // 同主题去重拦下的第二条事件：也只留一行审计。
+        for event in rows.suppressed {
+            let key = format!("suppressed:{}", event.candidate.trigger);
+            let cutoff = now - chrono::Duration::hours(radar::MARKET_TOPIC_GAP_HOURS);
+            if !butler.state.ledger.suppressed_about(&key, cutoff) {
+                butler
+                    .state
+                    .ledger
+                    .record_suppressed(now, &key, event.candidate.reason);
+                suppressed.push(event);
+            }
+        }
+        butler.state.ledger.trim(now, 30);
+        if let Err(error) = butler.save_state() {
+            eprintln!("mns-butlerd: 雷达账本保存失败：{error:#}");
+        }
+    }
+
+    // 抑制也要能从 outbox 里查到：只写审计，不进 pending、不弹通知。
+    for event in &suppressed {
+        if let Err(error) = orchestrator::enqueue_suppressed(now, &event.candidate, &event.detail) {
+            eprintln!("mns-butlerd: 雷达抑制审计写入失败：{error:#}");
         }
     }
 
@@ -940,6 +1000,72 @@ async fn run_agent_init() -> Result<bool> {
             }
         };
     let facts = ledger.with_promises(&butler.memory, now.date_naive());
+
+    // 账户状态没变时不要每小时换一句话重复提醒：同一状态 3 天内只开口一次。
+    // 决策日前一天例外：那天说「明天决策日、当前偏离多少」有信息量，当天
+    // 允许一次。检查在拉起 ACP 会话之前判，省掉一整轮模型成本；抑制本身
+    // 写进 outbox 审计，不静默丢。快照只在真正开口后更新，所以「账户后来
+    // 变了」仍能识别。
+    let decision_weekday = money_never_sleep::config::AppConfig::load()
+        .ok()
+        .map(|config| config.rebalance.decision_weekday);
+    let suppressed_candidate = {
+        let _guard = writer_lock();
+        let mut butler = Butler::load()?;
+        let decision_eve = decision_weekday.is_some_and(|weekday| {
+            orchestrator::decision_eve_open(weekday, &butler.state.ledger, now)
+        });
+        let mut candidate = None;
+        if !decision_eve
+            && let Some(snapshot) = butler.state.last_agent_init_snapshot.clone()
+            && orchestrator::agent_init_state_repeat(
+                Some(&snapshot),
+                &facts,
+                now,
+                AGENT_INIT_SAME_STATE_DAYS,
+            )
+        {
+            let key = "suppressed:agent-init:state-unchanged";
+            // 同样的抑制原因每天只留一行，避免每次唤醒都刷审计。
+            if !butler
+                .state
+                .ledger
+                .suppressed_about(key, now - chrono::Duration::hours(24))
+            {
+                butler
+                    .state
+                    .ledger
+                    .record_suppressed(now, key, schedule::SpeakReason::AgentInit);
+                butler.state.ledger.trim(now, 30);
+                butler.save_state()?;
+                candidate = Some(SpeakCandidate {
+                    reason: schedule::SpeakReason::AgentInit,
+                    trigger: format!("agent-init:state-unchanged:{}", now.format("%Y-%m-%d")),
+                    draft: format!(
+                        "账户状态未变（总资产 ¥{:.2}，没有腿跨出带宽），{} 天内已提醒过，本次不重复提醒。",
+                        facts.total_assets, AGENT_INIT_SAME_STATE_DAYS
+                    ),
+                    chat: None,
+                });
+            }
+        }
+        candidate
+    };
+    if let Some(candidate) = suppressed_candidate {
+        if let Err(error) = orchestrator::enqueue_suppressed(
+            now,
+            &candidate,
+            "账户状态未变（总资产变动 <0.5% 且无腿跨带），3 天内已提醒过",
+        ) {
+            eprintln!("mns-butlerd: agent-init 抑制审计写入失败：{error:#}");
+        }
+        record_init(
+            AgentInitOutcome::Silent,
+            Some("账户状态未变，3 天内已提醒过，本次不重复开口"),
+        );
+        return Ok(false);
+    }
+
     let memory = talk::memory_lines(&butler.memory, now.date_naive());
     let recent = talk::recent_lines(&session);
     let settings = chat::chat_settings();
@@ -1018,7 +1144,21 @@ async fn run_agent_init() -> Result<bool> {
         let _guard = writer_lock();
         let mut butler = Butler::load()?;
         let now = Local::now();
-        if schedule::gate(&butler.state.policy, &butler.state.ledger, now).is_err() {
+        if let Err(reason) = schedule::gate(&butler.state.policy, &butler.state.ledger, now) {
+            // 回答已经生成，只是额度/静音不放行：留痕，不静默丢。
+            let candidate = SpeakCandidate {
+                reason: SpeakReason::AgentInit,
+                trigger: agent_init_trigger(&butler.state.ledger, now),
+                draft: text,
+                chat,
+            };
+            if let Err(error) = orchestrator::enqueue_suppressed(
+                now,
+                &candidate,
+                &format!("回答到达时被拦下：{}", reason.label()),
+            ) {
+                eprintln!("mns-butlerd: agent-init 抑制审计写入失败：{error:#}");
+            }
             record_init(AgentInitOutcome::Silent, Some("回答到达时额度已满"));
             return Ok(false);
         }
@@ -1031,6 +1171,9 @@ async fn run_agent_init() -> Result<bool> {
         butler.state.ledger.record(now, &candidate);
         butler.state.ledger.trim(now, 30);
         butler.state.agent_init_failures = 0;
+        // 真正开口后才更新状态基线：抑制不该把「上次说过的状态」挪走。
+        butler.state.last_agent_init_snapshot =
+            Some(orchestrator::AgentInitSnapshot::from_facts(&facts, now));
         butler.save_state()?;
         orchestrator::enqueue_notice(now, &candidate)?;
         orchestrator::enqueue_pending(now, &candidate)?;

@@ -27,7 +27,7 @@ pub fn render(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElement {
             .into_any_element();
     };
 
-    let Some(plan) = &data.plan else {
+    let Some(plan) = &data.execution else {
         // 清单与总览页同一份定义：这里只挑出挡住「生成计划」的两步。
         // 危险在于「确认风险档位」曾经被硬编码成已完成——新用户看到的
         // 是一排绿勾，而那个 84% 的目标仓位其实没人选过。
@@ -159,6 +159,17 @@ pub fn render(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElement {
                                             }
                                         )),
                                 ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .text_color(rgb(TEXT_TERTIARY))
+                                .child(format!(
+                                    "本月计划 {} · 已执行 {} · 缺口 {}",
+                                    money(plan.monthly),
+                                    money(plan.month_bought),
+                                    money(plan.month_gap)
+                                )),
                         ),
                 )
                 .child(div().w(px(1.)).h(px(64.)).bg(rgb(DIVIDER)))
@@ -183,10 +194,33 @@ pub fn render(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElement {
                 .child(rules_card(data)),
         );
 
-    if plan.cash_constrained {
+    if plan.budget + 0.01 < plan.monthly {
         root = root.child(notice(
-            "现金不足，买入金额已按比例缩减。先入金，或下调月投入。",
+            format!(
+                "现金不足：执行卡按可用现金 {} 封顶，少投 {}。先入金，或下调月投入。",
+                money(plan.budget),
+                money(plan.monthly - plan.budget)
+            ),
             (WARNING, WARNING_SOFT),
+        ));
+    }
+    if plan.diagnostic_buy > plan.total_buy + 0.01 || plan.diagnostic_sell > 0.01 {
+        let coverage = if plan.diagnostic_buy > 0.01 {
+            format!(
+                "；本月执行卡覆盖其中 {}，剩余缺口由后续月份定投补足",
+                money(plan.diagnostic_covered())
+            )
+        } else {
+            String::new()
+        };
+        root = root.child(notice(
+            format!(
+                "再平衡诊断：若一次买回目标需买入 {}、卖出 {}{}——这是标尺，不是今日执行额。",
+                money(plan.diagnostic_buy),
+                money(plan.diagnostic_sell),
+                coverage
+            ),
+            (TEXT_SECONDARY, LAYER),
         ));
     }
 
@@ -221,14 +255,14 @@ fn leg_color(name: &str) -> u32 {
 }
 
 fn legs_card(data: &Snapshot) -> Div {
-    let Some(plan) = &data.plan else {
+    let Some(plan) = &data.execution else {
         return card_pad();
     };
     let mut card = card_pad()
         .gap(px(0.))
         .child(div().pb(px(10.)).child(card_header_linked(
             "分腿分配",
-            "只买不卖；当前与偏离含本月新钱",
+            "只买不卖；当前/偏离按实际总资产，本月新钱未计入",
             help_links::BAND_PER_LEG,
         )));
 
@@ -340,16 +374,20 @@ fn legs_card(data: &Snapshot) -> Div {
                 .text_size(px(12.5))
                 .text_color(rgb(TEXT_SECONDARY))
                 .child(format!(
-                    "合计买入 {} · 预计费用 {}",
+                    "合计买入 {} · 预计费用 {}{}",
                     money(plan.total_buy),
-                    money(plan.estimated_fees)
+                    money(plan.estimated_fees),
+                    plan.unallocated_note
+                        .as_ref()
+                        .map(|note| format!(" · {note}"))
+                        .unwrap_or_default()
                 )),
         ),
     )
 }
 
 fn explain_card(data: &Snapshot) -> Div {
-    let Some(plan) = &data.plan else {
+    let Some(plan) = &data.execution else {
         return card_pad();
     };
     let gap = plan.target_risk_pct - plan.current_risk_pct;

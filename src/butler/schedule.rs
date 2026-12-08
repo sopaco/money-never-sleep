@@ -307,6 +307,11 @@ impl Default for SpeakPolicy {
 #[serde(default)]
 pub struct SpeakLedger {
     pub records: Vec<SpeakRecord>,
+    /// 本来想说、但被限频/同主题去重拦下的记录。
+    ///
+    /// 单独一本账：它不占说话额度，只用于「为什么没说」的审计与避免同一
+    /// 条抑制原因每小时重复刷 `outbox.jsonl`。
+    pub suppressed: Vec<SpeakRecord>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -325,9 +330,26 @@ impl SpeakLedger {
         });
     }
 
+    /// 记一条被抑制的开口。`trigger` 用去重键（不是原始事件键），
+    /// 同一原因在窗口内只留一行。
+    pub fn record_suppressed(&mut self, at: DateTime<Local>, trigger: &str, reason: SpeakReason) {
+        self.suppressed.push(SpeakRecord {
+            at,
+            trigger: trigger.to_owned(),
+            reason,
+        });
+    }
+
+    pub fn suppressed_about(&self, trigger: &str, cutoff: DateTime<Local>) -> bool {
+        self.suppressed
+            .iter()
+            .any(|record| record.trigger == trigger && record.at >= cutoff)
+    }
+
     pub fn trim(&mut self, now: DateTime<Local>, days: i64) {
         let cutoff = now - chrono::Duration::days(days.max(1));
         self.records.retain(|record| record.at >= cutoff);
+        self.suppressed.retain(|record| record.at >= cutoff);
     }
 
     /// 纪律提醒在 `cutoff` 之后开了几次口（不含市场类：那类有独立额度）。
@@ -359,11 +381,32 @@ impl SpeakLedger {
             .max()
     }
 
+    /// 同一主题的市场事件是否在 `cutoff` 之后已经开口过。
+    ///
+    /// 主题取自事件触发键的类别段（`event:rate:...` → `rate`）。同一类
+    /// 新闻（例如两条美联储消息）在 24 小时内只提醒一次，剩下的留痕不打扰。
+    pub fn market_topic_spoken_since(&self, topic: &str, cutoff: DateTime<Local>) -> bool {
+        self.records.iter().any(|record| {
+            record.reason == SpeakReason::MarketEvent
+                && record.at >= cutoff
+                && market_topic(&record.trigger) == Some(topic)
+        })
+    }
+
     pub fn spoke_about(&self, trigger: &str, cutoff: DateTime<Local>) -> bool {
         self.records
             .iter()
             .any(|record| record.trigger == trigger && record.at >= cutoff)
     }
+}
+
+/// 市场事件触发键的类别段：`event:rate:美联储+25` → `rate`。
+///
+/// 不是 `event:` 开头的（任务、简报、agent 开口）返回 `None`。
+pub fn market_topic(trigger: &str) -> Option<&str> {
+    let rest = trigger.strip_prefix("event:")?;
+    let topic = rest.split(':').next().unwrap_or_default();
+    (!topic.is_empty()).then_some(topic)
 }
 
 /// 开口判定结果。`Silent` 必须带原因，便于事后审计。
@@ -1047,5 +1090,46 @@ mod tests {
             "简报不该把突发额度用光"
         );
         assert!(market_window(&policy, now).is_ok());
+    }
+
+    #[test]
+    fn 市场主题从触发键里取类别段() {
+        assert_eq!(market_topic("event:rate:美联储+25"), Some("rate"));
+        assert_eq!(market_topic("event:inflation:CPI"), Some("inflation"));
+        assert_eq!(market_topic("brief:2026-12-08:0490"), None);
+        assert_eq!(market_topic("agent-init:2026-12-08:1"), None);
+        assert_eq!(market_topic("event:"), None);
+    }
+
+    #[test]
+    fn 同主题二十四小时内只提醒一次() {
+        // 12-08 两条美联储新闻：类别都是 rate，第二条只该留痕。
+        let now = at(20, 12);
+        let mut ledger = SpeakLedger::default();
+        ledger.records.push(SpeakRecord {
+            at: now - chrono::Duration::hours(2),
+            trigger: "event:rate:美联储".to_owned(),
+            reason: SpeakReason::MarketEvent,
+        });
+        assert!(ledger.market_topic_spoken_since("rate", now - chrono::Duration::hours(24)));
+        assert!(!ledger.market_topic_spoken_since("inflation", now - chrono::Duration::hours(24)));
+        assert!(
+            !ledger.market_topic_spoken_since("rate", now - chrono::Duration::hours(1)),
+            "超出窗口就不算说过"
+        );
+
+        let key = "suppressed:event:rate:美联储+2";
+        assert!(!ledger.suppressed_about(key, now - chrono::Duration::hours(24)));
+        ledger.record_suppressed(now, key, SpeakReason::MarketEvent);
+        assert!(ledger.suppressed_about(key, now - chrono::Duration::hours(24)));
+        // 抑制不占说话额度。
+        assert!(
+            ledger.last_reason_at(SpeakReason::MarketEvent)
+                == Some(now - chrono::Duration::hours(2))
+        );
+        // 修剪同时清抑制账。
+        ledger.trim(now + chrono::Duration::days(31), 30);
+        assert!(ledger.suppressed.is_empty());
+        assert!(ledger.records.is_empty());
     }
 }

@@ -33,6 +33,25 @@ pub struct CashFlow {
     pub note: Option<String>,
 }
 
+/// 一条腿的每日快照（实际总资产口径）。与 `portfolio_snapshots` 同日写入，
+/// 让「今日变化」能回答「这条腿昨天偏向多少、今天偏向多少」——聚合快照只有
+/// 现金/持仓/总资产三个数，推不出腿级偏离。
+#[derive(Debug, Clone, PartialEq)]
+pub struct LegSnapshot {
+    pub category: String,
+    pub value: f64,
+    pub drift_pp: f64,
+}
+
+/// 某一天的总资产快照（读档用，包含分项）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PortfolioSnapshotRow {
+    pub date: chrono::NaiveDate,
+    pub cash: f64,
+    pub holdings_value: f64,
+    pub total_value: f64,
+}
+
 pub struct Database {
     conn: Connection,
 }
@@ -170,10 +189,38 @@ impl Database {
                 asset_code TEXT NOT NULL,
                 price REAL NOT NULL,
                 price_date TEXT NOT NULL,
+                nav_date TEXT,
                 UNIQUE(asset_code, price_date)
+            );
+            CREATE TABLE IF NOT EXISTS leg_snapshots (
+                snap_date TEXT NOT NULL,
+                category TEXT NOT NULL,
+                value REAL NOT NULL,
+                drift_pp REAL NOT NULL,
+                PRIMARY KEY (snap_date, category)
             );
             INSERT OR IGNORE INTO cash (id, balance) VALUES (1, 0);",
         )?;
+        // 老库原地补列：`CREATE TABLE IF NOT EXISTS` 不会给已存在的表加列。
+        // nav_date 缺省 NULL = 升级前的抓取记录，没有价值日可比，按「未更新」
+        // 处理，等下一次刷价自然补齐。
+        self.ensure_column("price_history", "nav_date", "TEXT")?;
+        Ok(())
+    }
+
+    /// SQLite 没有 `ADD COLUMN IF NOT EXISTS`；照 `pragma_table_info` 判断后补列。
+    fn ensure_column(&self, table: &str, column: &str, decl: &str) -> Result<()> {
+        let exists: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2",
+            params![table, column],
+            |row| row.get(0),
+        )?;
+        if exists == 0 {
+            self.conn.execute(
+                &format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"),
+                [],
+            )?;
+        }
         Ok(())
     }
 
@@ -406,6 +453,128 @@ impl Database {
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// 写入某日的腿快照（同日重跑覆盖，与总资产快照同语义）。
+    /// 空 `rows` 时什么都不做——没有持仓的账户没有腿，不该留下空行。
+    pub fn upsert_leg_snapshots(
+        &self,
+        date: chrono::NaiveDate,
+        rows: &[LegSnapshot],
+    ) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let date = date.format("%Y-%m-%d").to_string();
+        for row in rows {
+            self.conn.execute(
+                "INSERT INTO leg_snapshots (snap_date, category, value, drift_pp)
+                 VALUES (?, ?, ?, ?)
+                 ON CONFLICT(snap_date, category) DO UPDATE SET
+                    value = excluded.value,
+                    drift_pp = excluded.drift_pp",
+                params![date, row.category, row.value, row.drift_pp],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// 严格早于 `before` 的最近一份腿快照（报告在写今日快照之后才查询，
+    /// 用 `<` 才不会把今天刚写入的行当成「上一次」）。
+    pub fn previous_leg_snapshots(
+        &self,
+        before: chrono::NaiveDate,
+    ) -> Result<Option<(chrono::NaiveDate, Vec<LegSnapshot>)>> {
+        let before = before.format("%Y-%m-%d").to_string();
+        let date: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT MAX(snap_date) FROM leg_snapshots WHERE snap_date < ?",
+                params![before],
+                |row| row.get(0),
+            )
+            .unwrap_or(None);
+        let Some(date) = date else {
+            return Ok(None);
+        };
+        let snap_date =
+            chrono::NaiveDate::parse_from_str(&date, "%Y-%m-%d").context("腿快照日期无法解析")?;
+        let mut stmt = self.conn.prepare(
+            "SELECT category, value, drift_pp FROM leg_snapshots
+             WHERE snap_date = ? ORDER BY category",
+        )?;
+        let rows = stmt.query_map(params![date], |row| {
+            Ok(LegSnapshot {
+                category: row.get(0)?,
+                value: row.get(1)?,
+                drift_pp: row.get(2)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(Some((snap_date, out)))
+    }
+
+    /// 严格早于 `before` 的最近一份总资产快照。今日快照已先写入，故用 `<`。
+    pub fn previous_portfolio_snapshot(
+        &self,
+        before: chrono::NaiveDate,
+    ) -> Result<Option<PortfolioSnapshotRow>> {
+        let before = before.format("%Y-%m-%d").to_string();
+        let mut stmt = self.conn.prepare(
+            "SELECT snap_date, cash, holdings_value, total_value
+             FROM portfolio_snapshots WHERE snap_date < ?
+             ORDER BY snap_date DESC LIMIT 1",
+        )?;
+        let mut rows = stmt.query(params![before])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        let date_str: String = row.get(0)?;
+        let date = chrono::NaiveDate::parse_from_str(&date_str, "%Y-%m-%d")
+            .context("总资产快照日期无法解析")?;
+        Ok(Some(PortfolioSnapshotRow {
+            date,
+            cash: row.get(1)?,
+            holdings_value: row.get(2)?,
+            total_value: row.get(3)?,
+        }))
+    }
+
+    /// 某标的最新 `limit` 条价格记录（抓取日降序），含价值日。
+    ///
+    /// 返回 `(抓取日, 价格, 价值日)`：价值日 `None` 表示升级前的老记录或
+    /// 没有净值日的行情，调用方不得据此判断「今天更新过」。
+    pub fn recent_price_rows(
+        &self,
+        code: &str,
+        limit: i64,
+    ) -> Result<Vec<(chrono::NaiveDate, f64, Option<chrono::NaiveDate>)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT price_date, price, nav_date FROM price_history
+             WHERE asset_code = ? ORDER BY price_date DESC LIMIT ?",
+        )?;
+        let rows = stmt.query_map(params![code, limit], |row| {
+            let date: String = row.get(0)?;
+            let nav: Option<String> = row.get(2)?;
+            Ok((date, row.get::<_, f64>(1)?, nav))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (date, price, nav) = row?;
+            let date = chrono::NaiveDate::parse_from_str(&date, "%Y-%m-%d")
+                .context("价格历史日期无法解析")?;
+            let nav = nav
+                .map(|text| {
+                    chrono::NaiveDate::parse_from_str(&text, "%Y-%m-%d")
+                        .context("价格历史价值日无法解析")
+                })
+                .transpose()?;
+            out.push((date, price, nav));
         }
         Ok(out)
     }
@@ -647,7 +816,20 @@ impl Database {
         Ok(())
     }
 
-    pub fn update_price(&self, code: &str, price: f64) -> Result<()> {
+    /// 写入价格。`as_of` 是价格对应的价值日（基金净值日/估值日）；None 表示
+    /// **拿不到价值日**（手动价、JSONP 兜底），落库为 NULL，报告按「价格
+    /// 未更新」处理。实时行情（美股/ETF）由调用方显式传 `Some(今天)`。
+    ///
+    /// `price_date` 仍是**抓取日**（同日重跑覆盖），`nav_date` 才是**价值日**：
+    /// QDII 净值滞后 2–4 天是常态，若把净值日当抓取日，同一天会出现「报告说
+    /// 今天跌了、analyze 说净值未更新」两个说法。两列分开后，历史仍是一份
+    /// 逐日抓取记录，变化行按 `nav_date` 判断新鲜度。
+    pub fn update_price(
+        &self,
+        code: &str,
+        price: f64,
+        as_of: Option<chrono::NaiveDate>,
+    ) -> Result<()> {
         let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
         let rows = self.conn.execute(
             "UPDATE positions SET current_price = ?, updated_at = ? WHERE asset_code = ?",
@@ -659,11 +841,23 @@ impl Database {
         // C4 价格历史积累：任何价格落库（update-prices 批量 / mns price 手动）
         // 同价 upsert 进 price_history，趋势锚的 12 个月倒计时由此开始走。
         // 同日重跑覆盖而非重复（当日终态语义，与 portfolio_snapshots 一致）。
-        let today = Local::now().format("%Y-%m-%d").to_string();
+        //
+        // `as_of = None` **必须写成 NULL，不能落成今天**：手动价、天天基金
+        // JSONP 兜底、升级前的老记录都拿不到可靠价值日，落成今天会让滞后
+        // 净值重新冒充「今日涨跌」。NULL 的语义是「不知道，按未更新处理」。
+        let today = Local::now().date_naive();
+        let nav_date = as_of.map(|day| day.format("%Y-%m-%d").to_string());
         self.conn.execute(
-            "INSERT INTO price_history (asset_code, price, price_date) VALUES (?, ?, ?)
-             ON CONFLICT(asset_code, price_date) DO UPDATE SET price = excluded.price",
-            params![code, price, today],
+            "INSERT INTO price_history (asset_code, price, price_date, nav_date) VALUES (?, ?, ?, ?)
+             ON CONFLICT(asset_code, price_date) DO UPDATE SET
+                price = excluded.price,
+                nav_date = excluded.nav_date",
+            params![
+                code,
+                price,
+                today.format("%Y-%m-%d").to_string(),
+                nav_date
+            ],
         )?;
         Ok(())
     }
@@ -1121,5 +1315,102 @@ mod tests {
             (amount - 2919.40).abs() < 0.01,
             "跨日差额混着收益，不能当成期初本金"
         );
+    }
+
+    #[test]
+    fn 今日变化只取严格早于今天的快照() {
+        // 同日重跑时今日快照已经写入，若用 <= 会拿今天比自己，永远 0。
+        let db = memory_db();
+        let yesterday = NaiveDate::from_ymd_opt(2026, 12, 7).expect("日期");
+        let today = NaiveDate::from_ymd_opt(2026, 12, 8).expect("日期");
+        db.upsert_portfolio_snapshot(yesterday, 2_000.0, 7_500.0, 9_500.0, None)
+            .expect("昨日");
+        db.upsert_portfolio_snapshot(today, 2_660.60, 7_031.26, 9_691.86, None)
+            .expect("今日");
+
+        let prev = db
+            .previous_portfolio_snapshot(today)
+            .expect("读快照")
+            .expect("应有昨日快照");
+        assert_eq!(prev.date, yesterday);
+        assert!((prev.total_value - 9_500.0).abs() < 1e-9);
+        assert!(
+            db.previous_portfolio_snapshot(yesterday).unwrap().is_none(),
+            "早于最早快照时应返回 None，而不是拿当日顶替"
+        );
+
+        db.upsert_leg_snapshots(
+            yesterday,
+            &[LegSnapshot {
+                category: "us_stocks".into(),
+                value: 3_000.0,
+                drift_pp: -5.6,
+            }],
+        )
+        .expect("昨日腿");
+        db.upsert_leg_snapshots(
+            today,
+            &[LegSnapshot {
+                category: "us_stocks".into(),
+                value: 3_050.0,
+                drift_pp: -6.8,
+            }],
+        )
+        .expect("今日腿");
+        let (date, rows) = db
+            .previous_leg_snapshots(today)
+            .expect("读腿快照")
+            .expect("应有昨日腿");
+        assert_eq!(date, yesterday);
+        assert_eq!(rows.len(), 1);
+        assert!((rows[0].drift_pp - (-5.6)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn 价格历史分开记抓取日与净值日() {
+        // QDII 净值滞后是常态：12-08 抓到的净值日可能是 12-04。
+        // 抓取日记 price_date（同日覆盖），净值日记 nav_date（判新鲜度用）。
+        let db = memory_db();
+        db.add_position("018966", "纳指联接", "us_stocks")
+            .expect("建仓");
+        let today = Local::now().date_naive();
+        let nav_day = NaiveDate::from_ymd_opt(2026, 12, 4).expect("日期");
+
+        db.update_price("018966", 1.53, Some(nav_day))
+            .expect("最新净值");
+        db.update_price("018966", 1.53, Some(nav_day))
+            .expect("同日重复抓取");
+
+        let rows = db.recent_price_rows("018966", 2).expect("读历史");
+        assert_eq!(rows.len(), 1, "同一天抓取只能有一行");
+        assert_eq!(rows[0].0, today, "price_date 记抓取日");
+        assert_eq!(rows[0].2, Some(nav_day), "nav_date 记净值日");
+        assert_ne!(rows[0].2, Some(today), "净值日不得被换成抓取日");
+
+        // 实时行情（美股/ETF）没有净值日：调用方显式传 Some(today)，
+        // 让价值日等于抓取日。
+        db.add_position("AAPL", "苹果", "us_stocks").expect("美股");
+        db.update_price("AAPL", 210.0, Some(today)).expect("实时价");
+        let rows = db.recent_price_rows("AAPL", 1).expect("读最新");
+        assert_eq!(rows[0].2, Some(today));
+
+        // 拿不到价值日（手动价 / JSONP 兜底）→ NULL，按「未更新」处理。
+        // 绝不能落成今天，否则滞后净值会重新冒充今日涨跌。
+        db.add_position("MSFT", "微软", "us_stocks").expect("美股");
+        db.update_price("MSFT", 420.0, None).expect("未知价值日");
+        let rows = db.recent_price_rows("MSFT", 1).expect("读最新");
+        assert_eq!(rows[0].0, today, "抓取日照记");
+        assert_eq!(rows[0].2, None, "未知价值日必须留 NULL");
+
+        // 升级前的老记录没有 nav_date：按「未更新」处理，不拿抓取日冒充。
+        db.conn
+            .execute(
+                "INSERT INTO price_history (asset_code, price, price_date) VALUES (?, ?, ?)",
+                params!["018966", 1.50, "2026-12-07"],
+            )
+            .expect("老记录");
+        let rows = db.recent_price_rows("018966", 2).expect("读历史");
+        assert_eq!(rows[1].0, NaiveDate::from_ymd_opt(2026, 12, 7).unwrap());
+        assert_eq!(rows[1].2, None, "老记录没有价值日");
     }
 }

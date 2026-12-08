@@ -1225,6 +1225,8 @@ mod tests {
             draft: "美股偏离 6.2pp".to_owned(),
             chat: None,
             notice_id: "n-merge-1".to_owned(),
+            suppressed: false,
+            suppressed_reason: None,
         };
 
         let effects = service.merge_notices(&[notice.clone()], false);
@@ -1284,6 +1286,8 @@ mod tests {
                 "这一腿现在低于目标，超出你定的容忍范围。不用现在动，等 27 日再看。".to_owned(),
             ),
             notice_id: "n-merge-chat".to_owned(),
+            suppressed: false,
+            suppressed_reason: None,
         };
 
         let effects = service.merge_notices(&[notice], false);

@@ -3769,15 +3769,29 @@ fn tray_advice_copy(
             ),
         ),
         AdviceKind::Rebalance => match plan {
-            Some(plan) => (
-                "待调仓",
-                format!(
-                    "再平衡计划：买入 {} / 卖出 {}",
-                    money(plan.total_buy),
-                    money(plan.total_sell)
-                ),
-            ),
-            None => ("待设置", "再平衡计划缺少数据".to_owned()),
+            Some(plan) => {
+                let diagnostic = if plan.diagnostic_buy > plan.total_buy + 0.01 {
+                    format!(
+                        "；若一次买回目标需 {}，本月覆盖 {}",
+                        money(plan.diagnostic_buy),
+                        money(plan.diagnostic_covered)
+                    )
+                } else {
+                    String::new()
+                };
+                (
+                    "本月执行",
+                    format!(
+                        "本月买入 {}（计划 {} / 已执行 {}{}）{}",
+                        money(plan.total_buy),
+                        money(plan.budget.max(plan.month_gap + plan.month_bought)),
+                        money(plan.month_bought),
+                        caveat,
+                        diagnostic
+                    ),
+                )
+            }
+            None => ("待设置", "本月执行卡缺少数据".to_owned()),
         },
         AdviceKind::Hold => {
             let band = plan.map(|plan| plan.band_pp).unwrap_or(0.0);
@@ -5614,6 +5628,11 @@ mod tray_tests {
             total_buy,
             total_sell,
             has_orders: total_buy.abs() >= 1.0 || total_sell.abs() >= 1.0,
+            budget: total_buy.max(0.0),
+            month_bought: 0.0,
+            month_gap: total_buy.max(0.0),
+            diagnostic_buy: total_buy.max(0.0),
+            diagnostic_covered: total_buy.max(0.0),
         }
     }
 
@@ -5641,11 +5660,21 @@ mod tray_tests {
     fn rebalance_copy_is_about_amounts_not_timing() {
         let plan = plan(3000.0, 500.0, 4.0);
         let (label, text) = tray_advice_copy(AdviceKind::Rebalance, Some(&plan), None, false);
-        assert_eq!(label, "待调仓");
-        assert!(text.contains("再平衡计划"), "{text}");
+        assert_eq!(label, "本月执行");
+        assert!(text.contains("本月买入"), "{text}");
         // The FGI is a position target, never a buy/sell trigger.
         assert!(!text.contains("看多"), "{text}");
         assert!(!text.contains("抄底"), "{text}");
+    }
+
+    #[test]
+    fn rebalance_copy_explains_the_diagnostic_amount() {
+        let mut plan = plan(500.0, 0.0, 6.0);
+        plan.diagnostic_buy = 659.34;
+        plan.diagnostic_covered = 327.48;
+        let (_, text) = tray_advice_copy(AdviceKind::Rebalance, Some(&plan), None, false);
+        assert!(text.contains("若一次买回目标需 ¥659.34"), "{text}");
+        assert!(text.contains("本月覆盖 ¥327.48"), "{text}");
     }
 
     #[test]

@@ -1259,6 +1259,41 @@ pub fn event_key(score: &EventScore, item: &FeedItem) -> String {
 
 // ── 候选 ────────────────────────────────────────────────────────────────
 
+/// 同一主题的市场事件在多少小时内只提醒一次。
+///
+/// 主题 = 打分类别（`rate` / `inflation` / `china_policy` …）。两条美联储
+/// 消息（哪怕关键词与数字不同）属于同一主题，第二条只留痕不弹。
+pub const MARKET_TOPIC_GAP_HOURS: i64 = 24;
+
+/// 一条「本来会弹、被同主题去重拦下」的市场事件。
+#[derive(Debug, Clone)]
+pub struct SuppressedEvent {
+    pub candidate: SpeakCandidate,
+    pub detail: String,
+}
+
+/// 一轮市场判定结果：要说的 + 被抑制留痕的。
+#[derive(Debug, Clone, Default)]
+pub struct RadarRows {
+    pub candidates: Vec<SpeakCandidate>,
+    pub suppressed: Vec<SuppressedEvent>,
+}
+
+/// 同一主题的市场事件是否还在 24 小时抑制窗口内。
+///
+/// 与 [`candidates_with_suppressed`] 共用同一条规则；单独抽出来是为了
+/// 让这条「12-08 两条美联储新闻只提醒一次」的约束能被单测直接锁住。
+pub fn same_topic_suppressed(
+    ledger: &SpeakLedger,
+    score: &EventScore,
+    now: DateTime<Local>,
+) -> bool {
+    ledger.market_topic_spoken_since(
+        &score.category,
+        now - Duration::hours(MARKET_TOPIC_GAP_HOURS),
+    )
+}
+
 /// 从事件库里挑出此刻该说的候选。`ledger` 只用于去重与间隔，不改判定规则。
 pub fn candidates(
     now: DateTime<Local>,
@@ -1266,10 +1301,21 @@ pub fn candidates(
     policy: &SpeakPolicy,
     ledger: &SpeakLedger,
 ) -> Vec<SpeakCandidate> {
+    candidates_with_suppressed(now, config, policy, ledger).candidates
+}
+
+/// 同 [`candidates`]，同时返回被同主题去重拦下的事件，供调用方写审计。
+pub fn candidates_with_suppressed(
+    now: DateTime<Local>,
+    config: &RadarConfig,
+    policy: &SpeakPolicy,
+    ledger: &SpeakLedger,
+) -> RadarRows {
     if !config.enabled {
-        return Vec::new();
+        return RadarRows::default();
     }
     let dedupe_cutoff = now - Duration::days(policy.dedupe_days.max(1));
+    let topic_cutoff = now - Duration::hours(MARKET_TOPIC_GAP_HOURS);
 
     let mut scored = evaluate(now);
     scored.retain(|(_, score)| score.total >= config.brief_threshold);
@@ -1278,7 +1324,7 @@ pub fn candidates(
     }
     scored.retain(|(_, score)| score.tier != Tier::None);
 
-    let mut out = Vec::new();
+    let mut out = RadarRows::default();
 
     // 突发：最高分且未说过的事件，两条之间至少隔 `market_min_gap_minutes`。
     if let Some((item, score)) = scored.iter().find(|(item, score)| {
@@ -1286,15 +1332,30 @@ pub fn candidates(
             && score.total >= config.alert_threshold
             && !ledger.spoke_about(&trigger_for(item, score), dedupe_cutoff)
     }) {
-        let gap = Duration::minutes(policy.market_min_gap_minutes.max(1));
-        let recent = ledger.last_reason_at(SpeakReason::MarketEvent);
-        if recent.is_none_or(|last| now - last >= gap) {
-            out.push(SpeakCandidate {
-                reason: SpeakReason::MarketEvent,
-                trigger: trigger_for(item, score),
-                draft: banner_for(item, score, now),
-                chat: Some(event_chat(item, score)),
-            });
+        let candidate = SpeakCandidate {
+            reason: SpeakReason::MarketEvent,
+            trigger: trigger_for(item, score),
+            draft: banner_for(item, score, now),
+            chat: Some(event_chat(item, score)),
+        };
+        // 同主题 24h 只提醒一次：第二条不再弹，写进抑制审计。
+        if same_topic_suppressed(ledger, score, now) {
+            let key = format!("suppressed:{}", candidate.trigger);
+            if !ledger.suppressed_about(&key, topic_cutoff) {
+                out.suppressed.push(SuppressedEvent {
+                    detail: format!(
+                        "同主题（{}）{} 小时内已提醒过，本次只留痕不重复弹",
+                        score.category, MARKET_TOPIC_GAP_HOURS
+                    ),
+                    candidate,
+                });
+            }
+        } else {
+            let gap = Duration::minutes(policy.market_min_gap_minutes.max(1));
+            let recent = ledger.last_reason_at(SpeakReason::MarketEvent);
+            if recent.is_none_or(|last| now - last >= gap) {
+                out.candidates.push(candidate);
+            }
         }
     }
 
@@ -1310,7 +1371,7 @@ pub fn candidates(
             // 没有够格的事件时，指数本身就是外部环境：行情新鲜就照发，
             // 只是内容变成「今天外面涨跌如何、没有大事」。
             if !top.is_empty() || market_line().is_some() {
-                out.push(SpeakCandidate {
+                out.candidates.push(SpeakCandidate {
                     reason: SpeakReason::MarketBrief,
                     trigger,
                     draft: brief_banner(slot, &top),
@@ -1850,5 +1911,36 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].title, "英特尔 & AMD 上涨");
         assert!(items[0].url.contains("x=1&y=2"), "实际 {}", items[0].url);
+    }
+
+    fn score_of(category: &str) -> EventScore {
+        EventScore {
+            total: 1.0,
+            category: category.to_owned(),
+            tier: Tier::Alert,
+            signals: Vec::new(),
+            legs: Vec::new(),
+            reasons: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn 同主题二十四小时内只提醒一次() {
+        // 12-08 两条美联储新闻都属于 rate：第二条只留痕，不再弹。
+        let now = at(8, 9, 30);
+        let mut ledger = SpeakLedger::default();
+        ledger.records.push(crate::butler::schedule::SpeakRecord {
+            at: now - Duration::hours(2),
+            trigger: "event:rate:美联储".to_owned(),
+            reason: SpeakReason::MarketEvent,
+        });
+        assert!(same_topic_suppressed(&ledger, &score_of("rate"), now));
+        assert!(!same_topic_suppressed(&ledger, &score_of("inflation"), now));
+        // 24 小时窗口之后放行。
+        assert!(!same_topic_suppressed(
+            &ledger,
+            &score_of("rate"),
+            now + Duration::hours(23)
+        ));
     }
 }

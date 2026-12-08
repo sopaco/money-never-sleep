@@ -12,7 +12,7 @@ use chrono::{Datelike, Local, NaiveDate, NaiveDateTime, Utc};
 use crate::config::{AppConfig, RiskProfile};
 use crate::db::Database;
 use crate::models::Position;
-use crate::{discipline, guardrail, metrics, quote, sentiment, signal, strategy};
+use crate::{discipline, guardrail, metrics, quote, report, sentiment, signal, strategy};
 
 /// Category keys in the order the product presents them.
 pub const CATEGORY_KEYS: [&str; 3] = ["us_stocks", "cn_stocks", "counter_cyclical"];
@@ -178,6 +178,57 @@ pub struct PlanView {
 impl PlanView {
     pub fn has_orders(&self) -> bool {
         self.legs.iter().any(|leg| leg.amount.abs() >= 1.0)
+    }
+}
+
+/// 本月执行卡（`strategy::execution_card` 的 GUI 投影）。
+///
+/// 与报告【本月执行】、`mns plan` 读同一份引擎输出；计划页与总览结论卡都
+/// 只认这里，不再各自用月投计划重算一套「本月买入」。
+#[derive(Clone, Debug, Default)]
+pub struct ExecutionView {
+    pub monthly: f64,
+    /// min(月投入, 现金)
+    pub budget: f64,
+    pub cash: f64,
+    pub total_assets: f64,
+    pub band_pp: f64,
+    pub score: f64,
+    pub target_risk_pct: f64,
+    pub current_risk_pct: f64,
+    /// 本月可执行买入合计
+    pub total_buy: f64,
+    pub estimated_fees: f64,
+    /// 没分配出去的钱（留现金）
+    pub unallocated: f64,
+    pub unallocated_note: Option<String>,
+    pub cash_shortfall: f64,
+    /// 再平衡诊断：回到目标所需买入（不是今日执行额）
+    pub diagnostic_buy: f64,
+    pub diagnostic_sell: f64,
+    pub sell_note: Option<String>,
+    /// 本月自然月已执行买入
+    pub month_bought: f64,
+    pub month_gap: f64,
+    pub prev_month_label: String,
+    pub prev_month_bought: f64,
+    pub prev_month_gap: f64,
+    pub legs: Vec<LegView>,
+}
+
+impl ExecutionView {
+    pub fn has_orders(&self) -> bool {
+        self.total_buy >= 1.0
+    }
+
+    /// 诊断金额里本月执行卡实际覆盖的部分（只算低于带宽的腿）。
+    /// 口径与 `strategy::ExecutionCard::diagnostic_covered` 相同。
+    pub fn diagnostic_covered(&self) -> f64 {
+        self.legs
+            .iter()
+            .filter(|leg| leg.drift_pp < -self.band_pp)
+            .map(|leg| leg.amount.max(0.0))
+            .sum()
     }
 }
 
@@ -374,6 +425,8 @@ pub struct Snapshot {
     pub drawdown: Option<DrawdownView>,
     pub signal: Option<SignalView>,
     pub plan: Option<PlanView>,
+    /// 本月执行卡（报告 / CLI / GUI / 管家同源），计划缺失时为 None。
+    pub execution: Option<ExecutionView>,
     pub plan_blocked: Option<String>,
     /// 决策日再平衡结论（与 `mns report` 决策版同源）。缺情绪历史时为
     /// None，UI 给空态，而不是用 50 分伪造一个可执行的结论。
@@ -611,7 +664,11 @@ fn snapshot_from_database(db: Database) -> Result<Snapshot> {
                 monthly,
                 score,
                 target_risk_pct: plan.target_risk_weight,
-                current_risk_pct: plan.current_risk_weight,
+                current_risk_pct: if total_assets > 0.0 {
+                    holdings_value / total_assets * 100.0
+                } else {
+                    0.0
+                },
                 band_pp: plan.band_pp,
                 total_buy: plan.total_buy,
                 total_sell: plan.total_sell,
@@ -621,6 +678,44 @@ fn snapshot_from_database(db: Database) -> Result<Snapshot> {
             }),
             None,
         )
+    };
+
+    // 本月执行卡：报告 / CLI / GUI / 管家共用同一份引擎输出。计划缺失
+    // （未设金额或没有情绪数据）时也给 None，由计划页显示同一句 blocked。
+    let execution = if plan.is_none() {
+        None
+    } else {
+        let score = signal_view
+            .as_ref()
+            .map(|s| s.effective_score)
+            .unwrap_or(50.0);
+        let card = strategy::execution_card(&config, score, cash, &positions, monthly, today);
+        let activity = report::month_activity(&db, &config)?;
+        let targets = strategy::calculate_rebalance_plan(&config, score, cash, &positions, today);
+        Some(ExecutionView {
+            monthly,
+            budget: card.budget,
+            cash: card.cash,
+            total_assets: card.total_assets,
+            band_pp: card.band_pp,
+            score,
+            target_risk_pct: targets.target_risk_weight,
+            current_risk_pct: targets.current_risk_weight,
+            total_buy: card.total_buy,
+            estimated_fees: card.estimated_fees(&config.costs),
+            unallocated: card.unallocated,
+            unallocated_note: card.unallocated_note.clone(),
+            cash_shortfall: card.cash_shortfall,
+            diagnostic_buy: card.diagnostic_buy,
+            diagnostic_sell: card.diagnostic_sell,
+            sell_note: card.sell_note.clone(),
+            month_bought: activity.month_bought,
+            month_gap: (monthly - activity.month_bought).max(0.0),
+            prev_month_label: activity.prev_month_label.clone(),
+            prev_month_bought: activity.prev_month_bought,
+            prev_month_gap: (monthly - activity.prev_month_bought).max(0.0),
+            legs: execution_leg_views(&card.legs),
+        })
     };
 
     // 本周结论的数据底座：决策日再平衡计划，与 `mns report` 决策版同源。
@@ -797,6 +892,7 @@ fn snapshot_from_database(db: Database) -> Result<Snapshot> {
         drawdown,
         signal: signal_view,
         plan,
+        execution,
         plan_blocked,
         rebalance,
         next_decision_day,
@@ -813,6 +909,25 @@ fn snapshot_from_database(db: Database) -> Result<Snapshot> {
     })
 }
 
+/// 标的明细 → 视图。金额按 `rounded_amounts` 取整，并让差额落在最大项上，
+/// 保证界面上 `sum(明细) == 腿合计取整后`，与报告/CLI 逐位一致。
+fn leg_items_view(items: &[strategy::LegItem], total: f64) -> Vec<LegItemView> {
+    let amounts = strategy::rounded_amounts(
+        &items.iter().map(|item| item.amount).collect::<Vec<_>>(),
+        total,
+    );
+    items
+        .iter()
+        .zip(amounts)
+        .map(|(item, amount)| LegItemView {
+            code: item.asset_code.clone(),
+            name: item.asset_name.clone(),
+            amount,
+            note: item.note.clone(),
+        })
+        .collect()
+}
+
 /// `strategy::LegPlan` → `LegView`，定投计划与再平衡结论共用同一映射，
 /// 两个视图的字段永远不漂移。
 fn leg_views(legs: &[strategy::LegPlan]) -> Vec<LegView> {
@@ -820,20 +935,26 @@ fn leg_views(legs: &[strategy::LegPlan]) -> Vec<LegView> {
         .map(|leg| LegView {
             category_cn: leg.category_cn.clone(),
             target_pct: leg.target_weight,
-            current_pct: leg.current_weight,
-            drift_pp: leg.drift_pp,
+            current_pct: leg.actual_weight,
+            drift_pp: leg.actual_drift_pp,
             amount: leg.amount,
             hold_reason: leg.hold_reason.clone(),
-            items: leg
-                .items
-                .iter()
-                .map(|item| LegItemView {
-                    code: item.asset_code.clone(),
-                    name: item.asset_name.clone(),
-                    amount: item.amount,
-                    note: item.note.clone(),
-                })
-                .collect(),
+            items: leg_items_view(&leg.items, leg.amount),
+        })
+        .collect()
+}
+
+/// `strategy::ExecutionLeg` → `LegView`。执行卡的逐腿金额与报告/CLI 同源。
+fn execution_leg_views(legs: &[strategy::ExecutionLeg]) -> Vec<LegView> {
+    legs.iter()
+        .map(|leg| LegView {
+            category_cn: leg.category_cn.clone(),
+            target_pct: leg.target_weight,
+            current_pct: leg.actual_weight,
+            drift_pp: leg.drift_pp,
+            amount: leg.amount,
+            hold_reason: leg.note.clone(),
+            items: leg_items_view(&leg.items, leg.amount),
         })
         .collect()
 }
@@ -1009,7 +1130,7 @@ pub async fn refresh_all_with(
         }
         outcome.price_failures = batch.failures;
         for update in batch.updates {
-            match db.update_price(&update.asset_code, update.new_price) {
+            match db.update_price(&update.asset_code, update.new_price, update.as_of) {
                 Ok(()) => outcome.prices.push(PriceChange {
                     code: update.asset_code,
                     name: update.asset_name,
@@ -1593,5 +1714,85 @@ mod tests {
             ..base
         };
         assert!(validate_market_policy(&no_gap).is_err());
+    }
+
+    #[test]
+    fn 执行卡明细视图取整后与腿合计一致() {
+        // GUI 与报告/CLI 共用 `rounded_amounts`：明细之和必须等于腿合计。
+        let legs = vec![strategy::ExecutionLeg {
+            category: "us_stocks".to_owned(),
+            category_cn: "美股".to_owned(),
+            target_weight: 37.4,
+            actual_weight: 30.6,
+            drift_pp: -6.8,
+            amount: 327.48,
+            edge_amount: 77.82,
+            plan_amount: 249.66,
+            items: vec![
+                strategy::LegItem {
+                    asset_code: "018966".to_owned(),
+                    asset_name: "汇添富纳斯达克100ETF".to_owned(),
+                    amount: 165.26,
+                    note: None,
+                    holding_days: None,
+                },
+                strategy::LegItem {
+                    asset_code: "539001".to_owned(),
+                    asset_name: "建信纳斯达克100ETF".to_owned(),
+                    amount: 162.21,
+                    note: None,
+                    holding_days: None,
+                },
+            ],
+            note: None,
+        }];
+        let views = execution_leg_views(&legs);
+        let items = &views[0].items;
+        assert_eq!(items[0].amount, 165.27);
+        assert_eq!(items[1].amount, 162.21);
+        let sum: f64 = items.iter().map(|item| item.amount).sum();
+        assert!((sum - 327.48).abs() < 1e-9, "{sum}");
+    }
+
+    #[test]
+    fn 诊断覆盖只算低于带宽的腿() {
+        // 真实 12-08：美股 -6.8pp（带宽外）买入 327.48；A股 -4.1pp（带宽内）
+        // 买入 172.52。诊断 ¥659.34 只对应美股，本月覆盖只能算 327.48。
+        let view = ExecutionView {
+            band_pp: 6.0,
+            total_buy: 500.0,
+            diagnostic_buy: 659.34,
+            legs: vec![
+                LegView {
+                    category_cn: "美股".to_owned(),
+                    target_pct: 37.44,
+                    current_pct: 30.6,
+                    drift_pp: -6.8,
+                    amount: 327.48,
+                    hold_reason: None,
+                    items: Vec::new(),
+                },
+                LegView {
+                    category_cn: "A股".to_owned(),
+                    target_pct: 29.1,
+                    current_pct: 25.0,
+                    drift_pp: -4.1,
+                    amount: 172.52,
+                    hold_reason: None,
+                    items: Vec::new(),
+                },
+                LegView {
+                    category_cn: "逆周期(黄金)".to_owned(),
+                    target_pct: 16.6,
+                    current_pct: 16.9,
+                    drift_pp: 0.3,
+                    amount: 0.0,
+                    hold_reason: Some("已到位".to_owned()),
+                    items: Vec::new(),
+                },
+            ],
+            ..ExecutionView::default()
+        };
+        assert!((view.diagnostic_covered() - 327.48).abs() < 1e-9);
     }
 }

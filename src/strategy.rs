@@ -81,10 +81,18 @@ pub struct LegPlan {
     pub category_cn: String,
     /// 目标权重（占总资产 %）
     pub target_weight: f64,
-    /// 当前权重（%）
+    /// 当前权重（%，含本月新钱的计划口径）。
+    ///
+    /// 定投金额按这个分母算（新钱到账后的目标值才可比），所以字段保持原义；
+    /// 展示「当前/偏离」时用 [`Self::actual_weight`]，避免同一天出现两个
+    /// 互相矛盾的「当前权重」。
     pub current_weight: f64,
-    /// 偏离（百分点），正数为超配
+    /// 偏离（百分点，计划口径），正数为超配
     pub drift_pp: f64,
+    /// 当前权重（%，实际总资产口径；与再平衡/执行卡同源）
+    pub actual_weight: f64,
+    /// 偏离（百分点，实际总资产口径），正数为超配
+    pub actual_drift_pp: f64,
     /// 建议金额，正数买入、负数卖出、0 为不动作
     pub amount: f64,
     /// 不动作的原因（在带宽内、金额过小、未过最短持有期等）
@@ -93,7 +101,7 @@ pub struct LegPlan {
     pub items: Vec<LegItem>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct LegItem {
     pub asset_code: String,
     pub asset_name: String,
@@ -169,7 +177,7 @@ impl RebalancePlan {
     }
 }
 
-fn category_cn(category: &str) -> &'static str {
+pub fn category_cn(category: &str) -> &'static str {
     match category {
         "us_stocks" => "美股",
         "cn_stocks" => "A股",
@@ -226,6 +234,11 @@ pub fn calculate_rebalance_plan(
             0.0
         };
         let drift_pp = current_weight - target_weight;
+        let actual_weight = if total > 0.0 {
+            current / total * 100.0
+        } else {
+            0.0
+        };
         let diff = current - target_value;
 
         let mut plan = LegPlan {
@@ -234,6 +247,8 @@ pub fn calculate_rebalance_plan(
             target_weight,
             current_weight,
             drift_pp,
+            actual_weight,
+            actual_drift_pp: actual_weight - target_weight,
             amount: 0.0,
             hold_reason: None,
             items: Vec::new(),
@@ -385,6 +400,8 @@ pub fn calculate_monthly_plan(
         + 0.0;
     // 新钱到账后的总资产口径
     let total = cash_balance + holdings + monthly;
+    // 实际总资产口径：只用于展示「当前权重/偏离」，与再平衡、执行卡同源。
+    let total_now = cash_balance + holdings;
 
     let mut legs: Vec<LegPlan> = Vec::new();
     let mut deficits = Vec::new();
@@ -405,6 +422,11 @@ pub fn calculate_monthly_plan(
             0.0
         };
         let deficit = (target_value - current).max(0.0);
+        let actual_weight = if total_now > 0.0 {
+            current / total_now * 100.0
+        } else {
+            0.0
+        };
         deficit_sum += deficit;
         deficits.push(deficit);
         legs.push(LegPlan {
@@ -413,6 +435,8 @@ pub fn calculate_monthly_plan(
             target_weight: leg_target[idx] * 100.0,
             current_weight,
             drift_pp: current_weight - leg_target[idx] * 100.0,
+            actual_weight,
+            actual_drift_pp: actual_weight - leg_target[idx] * 100.0,
             amount: 0.0,
             hold_reason: None,
             items: Vec::new(),
@@ -443,7 +467,7 @@ pub fn calculate_monthly_plan(
             .iter()
             .filter(|p| p.category == leg.category)
             .collect();
-        let items = split_within_leg(&members, amount, config.settings.max_contrarian_weight);
+        let mut items = split_within_leg(&members, amount, config.settings.max_contrarian_weight);
         if items.is_empty() {
             // 与再平衡同一条根因（R1 应修③）：这条腿的钱买不到东西，报出去
             // 就是一条无法执行的建议。清零 + 挂原因，合计只算可执行金额。
@@ -451,6 +475,7 @@ pub fn calculate_monthly_plan(
             leg.hold_reason = Some(NO_INSTRUMENT_REASON.to_owned());
             continue;
         }
+        annotate_daily_cap(&mut items, &leg.category, config);
         if deficits[idx] <= 0.0 {
             leg.hold_reason = Some("已达标，按目标权重分配新钱".to_string());
         }
@@ -473,6 +498,317 @@ pub fn calculate_monthly_plan(
         total_sell: 0.0,
         total_buy,
         cash_constrained: false,
+    }
+}
+
+/// 执行卡的一条腿：本月真正要买的钱从哪来、买多少。
+#[derive(Debug, Clone)]
+pub struct ExecutionLeg {
+    pub category: String,
+    pub category_cn: String,
+    pub target_weight: f64,
+    /// 实际总资产口径的当前权重（%）
+    pub actual_weight: f64,
+    /// 实际总资产口径的偏离（百分点）
+    pub drift_pp: f64,
+    /// 本月执行买入金额（可执行；缺失标的/到目标截断后）
+    pub amount: f64,
+    /// 其中「先补回带宽边缘」的部分
+    pub edge_amount: f64,
+    /// 其中「剩余新钱按计划分配」的部分
+    pub plan_amount: f64,
+    pub items: Vec<LegItem>,
+    /// 为什么是这个数：未补到边缘 / 其余缺口留到下月 / 已到位 / 缺标的
+    pub note: Option<String>,
+}
+
+/// 本月执行卡：唯一口径的「本月 500 怎么分」。
+///
+/// 规则（确定性，可复算，不改信号/目标/卖出规则）：
+/// 1. 预算 = min(月投入, 可用现金)，现金不够时封顶并写明差额；
+/// 2. 低于带宽下沿的腿先补到**带宽边缘**（不是补到目标）；
+/// 3. 边缘合计超过预算时，从最大缺口向下补满，余量写「留到下月」，不按比例稀释；
+/// 4. 剩余预算只在**低于目标**的腿之间按实际总资产口径的缺口比例分配；
+///    已到目标的腿标「已到位」，多出的钱留现金（不按含本月新钱的分母维持权重）；
+/// 5. 合成后超过目标值的部分砍掉，计入「未分配」，保证 sum(各腿) + 未分配 = 预算；
+/// 6. 高于带宽的腿只给卖出提示，不进本月买入合计。
+///
+/// 边缘补足**不受** `min_trade_amount` 约束：它只是同一笔月投的内部分配，
+/// 不增加交易次数；受约束会让这条规则在本账户几乎永远不触发。
+#[derive(Debug, Clone, Default)]
+pub struct ExecutionCard {
+    /// 本月预算（`config.cashflow.monthly`），**不是剩余可投**。
+    ///
+    /// 补记历史（`mns buy --date`）是独立动作，不占本月预算、不进这张卡；
+    /// 本月已执行多少由 `report::MonthActivity` 单独披露。这样 11 月补记之后，
+    /// 12 月的卡仍然是 ¥500，不会被历史补记吃成 0。
+    pub monthly: f64,
+    /// min(月投入, 现金)：本月最多能投多少
+    pub budget: f64,
+    pub cash: f64,
+    pub total_assets: f64,
+    pub band_pp: f64,
+    pub legs: Vec<ExecutionLeg>,
+    /// 可执行买入合计
+    pub total_buy: f64,
+    /// 没分配出去的钱（留现金），与 `total_buy` 一起等于 `budget`
+    pub unallocated: f64,
+    /// 未分配的人话（已到位 / 缺口留到下月 / 缺标的 / 现金封顶）
+    pub unallocated_note: Option<String>,
+    /// 现金不足月投入时少投的金额
+    pub cash_shortfall: f64,
+    /// 再平衡诊断：回到目标所需买入（不是今日执行额）
+    pub diagnostic_buy: f64,
+    /// 再平衡诊断：需确认的卖出合计
+    pub diagnostic_sell: f64,
+    pub sell_note: Option<String>,
+}
+
+impl ExecutionCard {
+    /// 按买入费率估算执行卡的申购费（只算买入腿）。
+    pub fn estimated_fees(&self, costs: &crate::config::Costs) -> f64 {
+        self.total_buy * costs.buy_rate()
+    }
+
+    /// 诊断金额里，本月执行卡实际覆盖的部分。
+    ///
+    /// 只算**低于带宽**的腿：这些才是再平衡诊断要求补的；带宽内的腿不参与
+    /// 诊断，它们的本月买入也不算「覆盖缺口」。展示层用它回答「¥659 里
+    /// 本月补了多少」，避免把总买入额误当成缺口覆盖。
+    pub fn diagnostic_covered(&self) -> f64 {
+        self.legs
+            .iter()
+            .filter(|leg| leg.drift_pp < -self.band_pp)
+            .map(|leg| leg.amount.max(0.0))
+            .sum()
+    }
+}
+
+pub fn execution_card(
+    config: &AppConfig,
+    score: f64,
+    cash: f64,
+    positions: &[Position],
+    monthly: f64,
+    today: NaiveDate,
+) -> ExecutionCard {
+    let categories = ["us_stocks", "cn_stocks", "counter_cyclical"];
+    // 卖出诊断仍由再平衡规则给（只提示、不进合计），顺带拿到同一份目标/偏离。
+    let rebalance = calculate_rebalance_plan(config, score, cash, positions, today);
+    let total = rebalance.total_assets;
+    let band = rebalance.band_pp;
+    let monthly = monthly.max(0.0);
+    let budget = monthly.min(cash.max(0.0));
+    let cash_shortfall = (monthly - budget).max(0.0);
+
+    let mut values = [0.0f64; 3];
+    for (i, cat) in categories.iter().enumerate() {
+        values[i] = positions
+            .iter()
+            .filter(|p| p.category == *cat)
+            .map(|p| p.market_value_or_cost())
+            .sum::<f64>()
+            + 0.0;
+    }
+
+    let mut legs: Vec<ExecutionLeg> = rebalance
+        .legs
+        .iter()
+        .map(|leg| ExecutionLeg {
+            category: leg.category.clone(),
+            category_cn: leg.category_cn.clone(),
+            target_weight: leg.target_weight,
+            actual_weight: leg.actual_weight,
+            drift_pp: leg.actual_drift_pp,
+            amount: 0.0,
+            edge_amount: 0.0,
+            plan_amount: 0.0,
+            items: Vec::new(),
+            note: None,
+        })
+        .collect();
+
+    // 1) 低于带宽下沿的腿：先算出「回到边缘」还差多少，按缺口从大到小补。
+    let mut edges: Vec<(usize, f64)> = legs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, leg)| {
+            if leg.drift_pp >= -band {
+                return None;
+            }
+            let edge_value = (leg.target_weight - band) / 100.0 * total;
+            let need = (edge_value - values[i]).max(0.0);
+            (need > 0.01).then_some((i, need))
+        })
+        .collect();
+    edges.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+    let mut remaining = budget;
+    for &(i, need) in &edges {
+        if remaining <= 0.01 {
+            legs[i].note = Some(format!("其余缺口 ¥{:.0} 留到下月", need));
+            continue;
+        }
+        let alloc = need.min(remaining);
+        legs[i].edge_amount = alloc;
+        remaining -= alloc;
+        if alloc + 0.01 < need {
+            legs[i].note = Some(format!("未补到边缘，缺口 ¥{:.0} 留到下月", need - alloc));
+        }
+    }
+
+    // 2) 剩余新钱只在**低于目标**的腿之间按缺口比例分配（实际总资产口径）。
+    //    已到目标的腿「已到位」，不再买入——不按含本月新钱的分母维持权重。
+    let remainder = remaining.max(0.0);
+    let mut unallocated = 0.0;
+    if remainder > 0.01 {
+        let mut deficits: Vec<(usize, f64)> = legs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, leg)| {
+                if leg.drift_pp >= 0.0 {
+                    return None;
+                }
+                let target_value = leg.target_weight / 100.0 * total;
+                let need = (target_value - values[i] - leg.edge_amount).max(0.0);
+                (need > 0.01).then_some((i, need))
+            })
+            .collect();
+        deficits.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let deficit_sum: f64 = deficits.iter().map(|(_, need)| *need).sum();
+        if deficit_sum <= 0.01 {
+            unallocated += remainder;
+        } else if deficit_sum <= remainder {
+            for (i, need) in &deficits {
+                legs[*i].plan_amount = *need;
+            }
+            unallocated += remainder - deficit_sum;
+        } else {
+            for (i, need) in &deficits {
+                legs[*i].plan_amount = remainder * *need / deficit_sum;
+            }
+        }
+    }
+
+    // 3) 合成 + 到目标截断（防浮点/边缘叠加越界）。目标按**实际总资产**：
+    //    已到目标的腿不再买，避免把「维持权重」误当成「今天要补」。
+    let mut total_buy = 0.0;
+    for (i, leg) in legs.iter_mut().enumerate() {
+        let cap = (leg.target_weight / 100.0 * total - values[i]).max(0.0);
+        let mut amount = leg.edge_amount + leg.plan_amount;
+        if amount > cap {
+            let excess = amount - cap;
+            unallocated += excess;
+            amount = cap;
+            // 截断先砍「剩余分配」，再砍边缘，保证展示的「补边 + 计划」
+            // 仍逐位加得回这条腿的买入额。
+            let plan_cut = excess.min(leg.plan_amount);
+            leg.plan_amount -= plan_cut;
+            leg.edge_amount = (amount - leg.plan_amount).max(0.0);
+        }
+        if amount <= 0.01 {
+            leg.amount = 0.0;
+            leg.edge_amount = 0.0;
+            leg.plan_amount = 0.0;
+            if leg.note.is_none() {
+                leg.note = Some(if leg.drift_pp >= 0.0 {
+                    "已到位".to_string()
+                } else {
+                    "带宽内，本月不补".to_string()
+                });
+            }
+            continue;
+        }
+        let members: Vec<&Position> = positions
+            .iter()
+            .filter(|p| p.category == leg.category)
+            .collect();
+        let mut items = split_within_leg(&members, amount, config.settings.max_contrarian_weight);
+        if items.is_empty() {
+            unallocated += amount;
+            leg.amount = 0.0;
+            leg.edge_amount = 0.0;
+            leg.plan_amount = 0.0;
+            leg.note = Some(NO_INSTRUMENT_REASON.to_owned());
+            continue;
+        }
+        annotate_daily_cap(&mut items, &leg.category, config);
+        leg.amount = amount;
+        leg.items = items;
+        total_buy += amount;
+    }
+
+    // 未分配必须说人话：到目标就说已到位，别说「未分配 ¥X」。
+    let unallocated_note = if monthly <= 0.0 {
+        Some("未设置月投入金额".to_string())
+    } else if budget <= 0.01 {
+        Some(format!(
+            "现金不足，本月无法执行（计划 ¥{:.0}，可用 ¥{:.2}）",
+            monthly, cash
+        ))
+    } else if unallocated > 0.01 {
+        if legs.iter().all(|leg| leg.drift_pp >= 0.0) {
+            Some(format!("本月无需再投，剩余 ¥{:.0} 留现金", unallocated))
+        } else if cash_shortfall > 0.01 {
+            Some(format!(
+                "现金封顶：计划 ¥{:.0}，可用 ¥{:.2}，剩余 ¥{:.0} 留到下月",
+                monthly, cash, unallocated
+            ))
+        } else if legs
+            .iter()
+            .any(|leg| leg.note.as_deref() == Some(NO_INSTRUMENT_REASON))
+        {
+            Some(format!(
+                "标的未覆盖的 ¥{:.0} 留在现金，补齐标的后继续",
+                unallocated
+            ))
+        } else if legs.iter().any(|leg| leg.drift_pp >= 0.0) {
+            // 原月投算法会把新钱按目标权重分给已到目标的腿（避免被新钱稀释），
+            // 但执行卡不为「维持权重」加仓：这部分留现金，并说清是哪条腿。
+            let reached: Vec<&str> = legs
+                .iter()
+                .filter(|leg| leg.drift_pp >= 0.0)
+                .map(|leg| leg.category_cn.as_str())
+                .collect();
+            Some(format!(
+                "剩余 ¥{:.0} 留现金（{}已到位，不再买入）",
+                unallocated,
+                reached.join("、")
+            ))
+        } else {
+            Some(format!("本月剩余 ¥{:.0} 留现金，缺口留到下月", unallocated))
+        }
+    } else {
+        None
+    };
+
+    let sell_legs: Vec<String> = rebalance
+        .legs
+        .iter()
+        .filter(|leg| leg.amount < -0.01)
+        .map(|leg| format!("{} ¥{:.0}", leg.category_cn, -leg.amount))
+        .collect();
+    let sell_note = (!sell_legs.is_empty()).then(|| {
+        format!(
+            "需你确认的卖出 {}（再平衡诊断，不进本月执行）",
+            sell_legs.join("、")
+        )
+    });
+
+    ExecutionCard {
+        monthly,
+        budget,
+        cash,
+        total_assets: total,
+        band_pp: band,
+        legs,
+        total_buy,
+        unallocated,
+        unallocated_note,
+        cash_shortfall,
+        diagnostic_buy: rebalance.total_buy,
+        diagnostic_sell: rebalance.total_sell,
+        sell_note,
     }
 }
 
@@ -552,6 +888,30 @@ pub fn profile_switch_impact(
     }
 }
 
+/// 场外 QDII 的每日限购是**单只单日**约束，不是单腿：一只基金一天最多买
+/// 到上限，金额超出时只能在建议里写清楚要分几天，不改金额、不挪预算。
+///
+/// 只在场外腿生效：`us_stocks` 走 QDII 联接通道，A 股/黄金走 cn_feeder
+/// （默认上限 0 = 不限）。文案是事实陈述，不写「限购未取到」这类猜测。
+fn annotate_daily_cap(items: &mut [LegItem], category: &str, config: &AppConfig) {
+    let cap = match category {
+        "us_stocks" => config.channels.qdii_feeder.daily_subscription_cap,
+        _ => config.channels.cn_feeder.daily_subscription_cap,
+    };
+    if cap <= 0.0 {
+        return;
+    }
+    for item in items {
+        if item.amount > cap + 0.005 {
+            let days = (item.amount / cap).ceil() as i64;
+            item.note = Some(format!(
+                "单只单日限购 ¥{:.0}：¥{:.0} 需分 {} 天买入",
+                cap, item.amount, days
+            ));
+        }
+    }
+}
+
 /// 腿内分摊：逆向加权（浮亏者多分），但对**个股**的深度浮亏做排除，
 /// 宽基指数/ETF 不排除——指数下跌 30% 正是逆向策略应加仓的时点，
 /// 旧逻辑把"个股基本面恶化"的规则错误地套用到了宽基上。
@@ -596,6 +956,35 @@ fn split_within_leg(members: &[&Position], amount: f64, max_weight: f64) -> Vec<
             holding_days: None,
         })
         .collect()
+}
+
+/// 把一组金额取整到分，并把舍入差额（±0.01）落到绝对值最大的那一项上。
+///
+/// 界面会分别打印标的明细和腿合计；各自独立四舍五入会出现
+/// `165.26 + 162.21 = 327.47 ≠ 327.48`。这里先把每项取到分，再把差额补到
+/// 最大项，保证 `sum(明细) == 腿合计取整后` 逐位成立。
+pub fn rounded_amounts(values: &[f64], total: f64) -> Vec<f64> {
+    let mut out: Vec<f64> = values
+        .iter()
+        .map(|value| (value * 100.0).round() / 100.0)
+        .collect();
+    if out.is_empty() {
+        return out;
+    }
+    let target = (total * 100.0).round() / 100.0;
+    let sum: f64 = out.iter().sum();
+    let diff = ((target - sum) * 100.0).round() / 100.0;
+    if diff.abs() >= 0.005 {
+        if let Some(index) = out
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+            .map(|(index, _)| index)
+        {
+            out[index] = ((out[index] + diff) * 100.0).round() / 100.0;
+        }
+    }
+    out
 }
 
 /// 粗略判断是否为宽基指数/ETF（用于区分"指数下跌"与"个股基本面恶化"）
@@ -1357,6 +1746,50 @@ mod tests {
     }
 
     #[test]
+    fn 定投展示权重用实际总资产口径() {
+        let c = AppConfig::default_config();
+        let positions = vec![pos(
+            "QQQ",
+            "纳指ETF",
+            "us_stocks",
+            1_000.0,
+            1.0,
+            1.0,
+            "2020-01-01",
+        )];
+        let cash = 9_000.0;
+        let monthly = 3_000.0;
+        let plan = calculate_monthly_plan(&c, 37.0, cash, &positions, monthly);
+
+        let holdings: f64 = positions
+            .iter()
+            .map(|p| p.market_value_or_cost())
+            .sum::<f64>()
+            + 0.0;
+        let total_now = cash + holdings;
+        for leg in &plan.legs {
+            let current: f64 = positions
+                .iter()
+                .filter(|p| p.category == leg.category)
+                .map(|p| p.market_value_or_cost())
+                .sum::<f64>();
+            let expected = current / total_now * 100.0;
+            assert!(
+                (leg.actual_weight - expected).abs() < 1e-9,
+                "{} 的展示权重必须用实际总资产分母，实际 {:.6} 预期 {:.6}",
+                leg.category_cn,
+                leg.actual_weight,
+                expected
+            );
+            assert!(
+                (leg.actual_drift_pp - (expected - leg.target_weight)).abs() < 1e-9,
+                "{} 的展示偏离必须与展示权重同源",
+                leg.category_cn
+            );
+        }
+    }
+
+    #[test]
     fn 缺标的腿在两条计划链路中的结论一致() {
         let c = AppConfig::default_config();
         let positions = vec![pos(
@@ -1451,5 +1884,319 @@ mod tests {
         let r1 = p1.total_sell / p1.total_assets;
         let r2 = p2.total_sell / p2.total_assets;
         assert!((r1 - r2).abs() < 1e-9, "{} vs {}", r1, r2);
+    }
+
+    #[test]
+    fn qdii限购按单只基金标注而不是整条腿() {
+        let mut c = AppConfig::default_config();
+        c.channels.qdii_feeder.daily_subscription_cap = 500.0;
+        // 一只美股联接基金独占整条腿的预算，必然超过单只单日上限。
+        let positions = vec![pos(
+            "018966",
+            "纳指联接",
+            "us_stocks",
+            100.0,
+            1.0,
+            1.0,
+            "2020-01-01",
+        )];
+        let plan = calculate_monthly_plan(&c, 20.0, 100_000.0, &positions, 3_000.0);
+        let leg = plan
+            .legs
+            .iter()
+            .find(|leg| leg.category == "us_stocks")
+            .expect("应有美股腿");
+        let item = leg.items.first().expect("美股腿应买得到标的");
+        assert!(item.amount > 500.0, "金额应超过单只上限：{}", item.amount);
+        let note = item.note.as_deref().unwrap_or_default();
+        assert!(
+            note.contains("单只单日限购 ¥500") && note.contains("需分"),
+            "应标注单只单日上限与拆分天数，实际：{note}"
+        );
+
+        // A 股场外通道限额为 0（不限），不得被 QDII 上限误伤。
+        let positions = vec![pos(
+            "007605",
+            "沪深300红利",
+            "cn_stocks",
+            100.0,
+            1.0,
+            1.0,
+            "2020-01-01",
+        )];
+        let plan = calculate_monthly_plan(&c, 20.0, 100_000.0, &positions, 3_000.0);
+        let leg = plan
+            .legs
+            .iter()
+            .find(|leg| leg.category == "cn_stocks")
+            .unwrap();
+        assert!(leg.items.iter().all(|item| item.note.is_none()));
+    }
+
+    #[test]
+    fn 腿金额合计始终等于可执行预算() {
+        // 单测锁守恒：各腿金额之和 = total_buy，且按缺口从大到小补满，
+        // 不做按比例稀释（Wave 3 执行卡沿用同一定义）。
+        let c = AppConfig::default_config();
+        let positions = vec![
+            pos("A", "A股ETF", "cn_stocks", 1_000.0, 1.0, 1.0, "2020-01-01"),
+            pos(
+                "B",
+                "黄金ETF",
+                "counter_cyclical",
+                200.0,
+                1.0,
+                1.0,
+                "2020-01-01",
+            ),
+        ];
+        let plan = calculate_monthly_plan(&c, 20.0, 100_000.0, &positions, 3_000.0);
+        let sum: f64 = plan
+            .legs
+            .iter()
+            .filter(|leg| leg.hold_reason.as_deref() != Some(NO_INSTRUMENT_REASON))
+            .map(|leg| leg.amount)
+            .sum();
+        assert!(
+            (sum - plan.total_buy).abs() < 1e-9,
+            "{sum} vs {}",
+            plan.total_buy
+        );
+    }
+
+    // ── 执行卡（P0-6）：顺序、守恒、缺口文案、不受 min_trade ──
+
+    fn card_case(
+        config: &AppConfig,
+        score: f64,
+        total: f64,
+        drifts: [f64; 3],
+    ) -> (f64, Vec<Position>) {
+        let (tu, tc, tcc) = config.asset_target_weights(score);
+        let targets = [tu, tc, tcc];
+        let cats = ["us_stocks", "cn_stocks", "counter_cyclical"];
+        let names = ["美股ETF", "A股ETF", "黄金ETF"];
+        let codes = ["US", "CN", "CC"];
+        let mut positions = Vec::new();
+        let mut holdings = 0.0;
+        for i in 0..3 {
+            let value = (targets[i] * 100.0 + drifts[i]) / 100.0 * total;
+            if value <= 0.0 {
+                continue;
+            }
+            holdings += value;
+            // shares=100，价格=市值/100，使 market_value 精确等于 value
+            positions.push(pos(
+                codes[i],
+                names[i],
+                cats[i],
+                100.0,
+                1.0,
+                value / 100.0,
+                "2020-01-01",
+            ));
+        }
+        (total - holdings, positions)
+    }
+
+    fn assert_conserved(card: &ExecutionCard) {
+        let sum: f64 = card.legs.iter().map(|leg| leg.amount).sum();
+        assert!(
+            (sum + card.unallocated - card.budget).abs() < 1e-6,
+            "各腿 {sum} + 未分配 {} 应等于预算 {}",
+            card.unallocated,
+            card.budget
+        );
+        assert!(
+            (sum - card.total_buy).abs() < 1e-6,
+            "total_buy 应与各腿之和一致"
+        );
+    }
+
+    #[test]
+    fn 执行卡先补边缘再分配剩余且总额守恒() {
+        let c = AppConfig::default_config();
+        let score = 50.0;
+        // 美股低于带宽下沿 2pp（band=4 → 缺口 6pp），其余腿在带宽内。
+        let (cash, positions) = card_case(&c, score, 10_000.0, [-6.0, -1.0, 1.0]);
+        let card = execution_card(&c, score, cash, &positions, 500.0, today());
+        let us = card
+            .legs
+            .iter()
+            .find(|l| l.category == "us_stocks")
+            .unwrap();
+        let edge = (6.0 - c.rebalance.band_pp) / 100.0 * 10_000.0;
+        assert!(
+            (us.edge_amount - edge).abs() < 1e-6,
+            "先把美股补回带宽边缘 ¥{edge}，实际 {}",
+            us.edge_amount
+        );
+        assert!(
+            us.amount > us.edge_amount + 1.0,
+            "剩余新钱应继续分到美股：amount {} > edge {}",
+            us.amount,
+            us.edge_amount
+        );
+        assert!((card.budget - 500.0).abs() < 1e-9);
+        assert_conserved(&card);
+    }
+
+    #[test]
+    fn 明细取整后必须加得回腿合计() {
+        // 真实 12-08 数据：各自四舍五入是 165.26 + 162.21 = 327.47，
+        // 与腿合计 327.48 差 1 分。差额补到最大项。
+        let rounded = rounded_amounts(&[165.26, 162.21], 327.48);
+        assert_eq!(rounded, vec![165.27, 162.21]);
+        let sum: f64 = rounded.iter().sum();
+        assert!((sum - 327.48).abs() < 1e-9, "{sum}");
+
+        // 明细本身已经对得齐时不动。
+        let exact = rounded_amounts(&[100.0, 50.0], 150.0);
+        assert_eq!(exact, vec![100.0, 50.0]);
+        // 空明细不生成假数据。
+        assert!(rounded_amounts(&[], 0.0).is_empty());
+    }
+
+    #[test]
+    fn 执行卡剩余只分给低于目标的腿且总额守恒() {
+        // 合并规则第 3 条：剩余按**实际总资产口径**的缺口比例分配，已到目标的
+        // 腿「已到位」不再买入，不按含本月新钱的分母维持权重。
+        let c = AppConfig::default_config();
+        let score = 50.0;
+        let (cash, positions) = card_case(&c, score, 10_000.0, [-6.0, -1.0, 1.0]);
+        let card = execution_card(&c, score, cash, &positions, 500.0, today());
+        let get = |cat: &str| card.legs.iter().find(|l| l.category == cat).unwrap();
+        // 美股：边缘 (6-4)% × 10000 = 200，剩余缺口 400；A股缺口 100；黄金超目标不参与。
+        let us = get("us_stocks");
+        let cn = get("cn_stocks");
+        let cc = get("counter_cyclical");
+        assert!((us.edge_amount - 200.0).abs() < 1e-6, "{}", us.edge_amount);
+        assert!((us.plan_amount - 240.0).abs() < 1e-6, "{}", us.plan_amount);
+        assert!((cn.plan_amount - 60.0).abs() < 1e-6, "{}", cn.plan_amount);
+        assert_eq!(cc.plan_amount, 0.0, "已到目标的腿不参与剩余分配");
+        assert_eq!(cc.amount, 0.0);
+        assert_eq!(cc.note.as_deref(), Some("已到位"));
+        // 合计必须正好等于预算，不能因为「不维持权重」而少投。
+        assert!((card.total_buy - card.budget).abs() < 1e-6);
+        assert_conserved(&card);
+    }
+
+    #[test]
+    fn 边缘缺口超过预算时从大到小补满并写明留到下月() {
+        let c = AppConfig::default_config();
+        let score = 50.0;
+        // 三条腿都低于带宽下沿，缺口 4pp/3pp/2pp，合计超过预算 500。
+        let (cash, positions) = card_case(&c, score, 10_000.0, [-8.0, -7.0, -6.0]);
+        let card = execution_card(&c, score, cash, &positions, 500.0, today());
+        let get = |cat: &str| card.legs.iter().find(|l| l.category == cat).unwrap();
+        let us = get("us_stocks");
+        let cn = get("cn_stocks");
+        let cc = get("counter_cyclical");
+        assert!(
+            (us.amount - 400.0).abs() < 1e-6,
+            "最大缺口先补满：{}",
+            us.amount
+        );
+        assert!(
+            (cn.amount - 100.0).abs() < 1e-6,
+            "余额只够部分：{}",
+            cn.amount
+        );
+        assert!((cc.amount - 0.0).abs() < 1e-6, "预算已用完：{}", cc.amount);
+        assert!(
+            cn.note
+                .as_deref()
+                .unwrap_or_default()
+                .contains("未补到边缘")
+                && cn.note.as_deref().unwrap_or_default().contains("留到下月"),
+            "部分补足应写明未补到边缘：{:?}",
+            cn.note
+        );
+        assert!(
+            cc.note.as_deref().unwrap_or_default().contains("其余缺口"),
+            "没分到预算的腿应写明其余缺口留到下月：{:?}",
+            cc.note
+        );
+        assert_conserved(&card);
+    }
+
+    #[test]
+    fn 边缘补足不受最小交易额约束() {
+        let mut c = AppConfig::default_config();
+        c.rebalance.min_trade_amount = 100_000.0;
+        let score = 50.0;
+        let (cash, positions) = card_case(&c, score, 10_000.0, [-6.0, -1.0, 1.0]);
+        let card = execution_card(&c, score, cash, &positions, 500.0, today());
+        let us = card
+            .legs
+            .iter()
+            .find(|l| l.category == "us_stocks")
+            .unwrap();
+        assert!(
+            us.edge_amount > 100.0,
+            "边缘补足是同一笔月投的内部分配，不该被 min_trade 拦掉：{}",
+            us.edge_amount
+        );
+        assert_conserved(&card);
+    }
+
+    #[test]
+    fn 全部到位时写明本月无需再投并留现金() {
+        let c = AppConfig::default_config();
+        let score = 50.0;
+        let (cash, positions) = card_case(&c, score, 10_000.0, [0.0, 0.0, 0.0]);
+        let card = execution_card(&c, score, cash, &positions, 500.0, today());
+        assert!((card.total_buy - 0.0).abs() < 1e-6, "到目标不应再买");
+        assert!((card.unallocated - 500.0).abs() < 1e-6);
+        let note = card.unallocated_note.as_deref().unwrap_or_default();
+        assert!(
+            note.contains("本月无需再投") && note.contains("留现金"),
+            "未分配必须说人话，实际：{note}"
+        );
+        assert!(
+            card.legs
+                .iter()
+                .all(|leg| leg.note.as_deref() == Some("已到位")),
+            "每条腿都应标已到位：{:?}",
+            card.legs.iter().map(|l| l.note.clone()).collect::<Vec<_>>()
+        );
+        assert_conserved(&card);
+    }
+
+    #[test]
+    fn 缺标的的钱留在现金而不是消失() {
+        let c = AppConfig::default_config();
+        let score = 50.0;
+        // 美股低于带宽，但持仓池里没有美股标的。
+        let (cash, positions) = card_case(&c, score, 10_000.0, [0.0, 0.0, 0.0]);
+        let mut positions = positions;
+        positions.retain(|p| p.category != "us_stocks");
+        let card = execution_card(&c, score, cash + 2_000.0, &positions, 500.0, today());
+        assert_conserved(&card);
+        let us = card
+            .legs
+            .iter()
+            .find(|l| l.category == "us_stocks")
+            .unwrap();
+        assert_eq!(us.note.as_deref(), Some(NO_INSTRUMENT_REASON));
+        assert!(
+            card.unallocated_note
+                .as_deref()
+                .unwrap_or_default()
+                .contains("补齐标的后继续"),
+            "缺标的的未分配要能指导下一步：{:?}",
+            card.unallocated_note
+        );
+    }
+
+    #[test]
+    fn 现金不足月投入时按现金封顶() {
+        let c = AppConfig::default_config();
+        let score = 50.0;
+        let (_, positions) = card_case(&c, score, 10_000.0, [-6.0, -1.0, 1.0]);
+        let card = execution_card(&c, score, 120.0, &positions, 500.0, today());
+        assert!((card.budget - 120.0).abs() < 1e-9);
+        assert!((card.cash_shortfall - 380.0).abs() < 1e-9);
+        assert_conserved(&card);
     }
 }

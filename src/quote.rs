@@ -8,7 +8,22 @@ pub struct PriceUpdate {
     pub asset_name: String,
     pub old_price: Option<f64>,
     pub new_price: f64,
+    /// 价格对应的价值日（基金是净值日/估值日；None = 拿不到价值日，
+    /// 落库为 NULL，报告按「价格未更新」处理）。
+    pub as_of: Option<chrono::NaiveDate>,
     pub source: String,
+}
+
+/// 一份可落库的报价：价格 + 价格对应的价值日。
+///
+/// 场外基金的净值天然滞后（QDII 2–4 天），抓取日与净值日必须分开记，
+/// 否则同一天会出现「报告说今天涨了、analyze 说净值未更新」两个说法。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PricePoint {
+    pub price: f64,
+    /// None = 报价没有可用的价值日（实时行情或兜底接口），落库为 NULL，
+    /// 由报告按「价格未更新」处理。
+    pub as_of: Option<chrono::NaiveDate>,
 }
 
 /// 股票报价信息（用于市场分析）
@@ -36,6 +51,87 @@ fn json_text(value: Option<&serde_json::Value>) -> String {
         Some(number @ serde_json::Value::Number(_)) => number.to_string(),
         _ => String::new(),
     }
+}
+
+/// 可正可负的数值字段（涨跌幅）。与价格不同，0 与负数都合法。
+fn parse_fund_number(value: Option<&serde_json::Value>) -> Option<f64> {
+    match value? {
+        serde_json::Value::String(text) => text.trim().parse::<f64>().ok(),
+        other => other.as_f64(),
+    }
+}
+
+/// 报价的日期字段 → 价值日。净值是 `YYYY-MM-DD`，盘中估值是
+/// `YYYY-MM-DD HH:MM`；只取日期部分，解析不了就返回 None（不猜）。
+pub fn parse_quote_date(text: &str) -> Option<chrono::NaiveDate> {
+    let date = text.get(..10)?;
+    chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()
+}
+
+/// 场外基金的一份报价：优先盘中估值，没有估值则回落到最近公布净值。
+#[derive(Debug, Clone, PartialEq)]
+pub struct FundQuote {
+    pub code: String,
+    pub name: String,
+    pub price: f64,
+    /// 日涨跌幅（%）；接口没给就是 None，不拿 0 冒充。
+    pub change_percent: Option<f64>,
+    /// 价格对应的日期/时刻：估值用 GZTIME，净值用 PDATE。
+    pub as_of: String,
+    /// true = 盘中估值；false = 已公布净值。
+    pub is_estimate: bool,
+}
+
+/// 解析东财基金条目。纯函数，供单测锁字段名（接口字段改名会当场失败）。
+pub fn parse_fund_quote(fund: &serde_json::Value) -> Option<FundQuote> {
+    let code = json_text(fund.get("FCODE"));
+    let name = json_text(fund.get("SHORTNAME"));
+    let nav = parse_fund_price(fund.get("NAV"));
+    let nav_date = json_text(fund.get("PDATE"));
+    let estimate = parse_fund_price(fund.get("GSZ"));
+
+    let (price, change_percent, as_of, is_estimate) = match estimate {
+        Some(price) => {
+            let time = json_text(fund.get("GZTIME"));
+            (
+                price,
+                parse_fund_number(fund.get("GSZZL")),
+                if time.is_empty() {
+                    nav_date.clone()
+                } else {
+                    time
+                },
+                true,
+            )
+        }
+        None => (
+            nav?,
+            parse_fund_number(fund.get("NAVCHGRT")),
+            nav_date,
+            false,
+        ),
+    };
+
+    if code.is_empty() || name.is_empty() || price <= 0.0 {
+        return None;
+    }
+    Some(FundQuote {
+        code,
+        name,
+        price,
+        change_percent,
+        as_of,
+        is_estimate,
+    })
+}
+
+/// 取一只场外基金的最新报价。代码不存在/接口不认时返回 `Ok(None)`，
+/// 网络与解析失败才返回 `Err`——调用方要能区分「没有这只」和「没取到」。
+pub async fn fetch_fund_quote(code: &str) -> Result<Option<FundQuote>> {
+    let Some(fund) = fetch_fund_entry(code).await? else {
+        return Ok(None);
+    };
+    Ok(parse_fund_quote(&fund))
 }
 
 /// 从东方财富移动端 API 取一只基金的最新条目（名称、净值、估值同源）。
@@ -80,18 +176,18 @@ async fn fetch_fund_entry(code: &str) -> Result<Option<serde_json::Value>> {
         .cloned())
 }
 
-/// 从东方财富移动端 API 获取基金净值/估值
-async fn fetch_from_eastmoney_mobile(code: &str) -> Result<Option<f64>> {
+/// 从东方财富移动端 API 获取基金净值/估值，并带上价值日。
+async fn fetch_from_eastmoney_mobile(code: &str) -> Result<Option<PricePoint>> {
     let Some(fund) = fetch_fund_entry(code).await? else {
         return Ok(None);
     };
-
-    // 优先取估算净值，没有则取单位净值
-    if let Some(price) = parse_fund_price(fund.get("GSZ")) {
-        return Ok(Some(price));
-    }
-
-    Ok(parse_fund_price(fund.get("NAV")))
+    let Some(quote) = parse_fund_quote(&fund) else {
+        return Ok(None);
+    };
+    Ok(Some(PricePoint {
+        price: quote.price,
+        as_of: parse_quote_date(&quote.as_of),
+    }))
 }
 
 /// 基金搜索建议接口。`key` 是自由文本（代码或名称），必须 URL 编码。
@@ -282,8 +378,33 @@ fn percent_encode(value: &str) -> String {
     out
 }
 
+/// 解析天天基金 JSONP 响应（纯函数，便于单测）。
+///
+/// 估值优先，回落净值；日期取估值时刻 `gztime` 或净值日 `jzrq`。
+/// 两者都没有可用日期时返回 `as_of = None`——**绝不**让调用方按今天记账，
+/// 那会把滞后净值重新伪装成今日涨跌。
+pub fn parse_tiantian_jsonp(text: &str) -> Option<PricePoint> {
+    let start = text.find("jsonpgz(")? + "jsonpgz(".len();
+    let end = text.rfind(')')?;
+    let json: serde_json::Value = serde_json::from_str(text.get(start..end)?).ok()?;
+
+    if let Some(price) = parse_fund_price(json.get("gsz")) {
+        return Some(PricePoint {
+            price,
+            as_of: parse_quote_date(&json_text(json.get("gztime"))),
+        });
+    }
+    if let Some(price) = parse_fund_price(json.get("dwjz")) {
+        return Some(PricePoint {
+            price,
+            as_of: parse_quote_date(&json_text(json.get("jzrq"))),
+        });
+    }
+    None
+}
+
 /// 从天天基金 JSONP API 获取基金估值价格（旧接口，部分网络环境已不可用）
-async fn fetch_from_tiantian_jsonp(code: &str) -> Result<Option<f64>> {
+async fn fetch_from_tiantian_jsonp(code: &str) -> Result<Option<PricePoint>> {
     let url = format!("http://fundgz.1234567.com.cn/js/{}.js", code);
 
     let client = reqwest::Client::builder()
@@ -304,32 +425,13 @@ async fn fetch_from_tiantian_jsonp(code: &str) -> Result<Option<f64>> {
     }
 
     let text = resp.text().await.context("读取响应失败")?;
-
-    // 解析 JSONP 格式: jsonpgz({"fundcode":"020972","name":"...","gsz":"1.4395",...});
-    if text.contains("jsonpgz(") {
-        let start = text.find('(').unwrap_or(0) + 1;
-        let end = text.rfind(')').unwrap_or(text.len());
-        let json_str = &text[start..end];
-
-        let json: serde_json::Value =
-            serde_json::from_str(json_str).context("解析天天基金响应失败")?;
-
-        if let Some(price) = parse_fund_price(json.get("gsz")) {
-            return Ok(Some(price));
-        }
-
-        if let Some(price) = parse_fund_price(json.get("dwjz")) {
-            return Ok(Some(price));
-        }
-    }
-
-    Ok(None)
+    Ok(parse_tiantian_jsonp(&text))
 }
 
 /// 从天天基金获取基金估值价格
-async fn fetch_from_tiantian(code: &str) -> Result<Option<f64>> {
-    if let Some(price) = fetch_from_eastmoney_mobile(code).await? {
-        return Ok(Some(price));
+async fn fetch_from_tiantian(code: &str) -> Result<Option<PricePoint>> {
+    if let Some(point) = fetch_from_eastmoney_mobile(code).await? {
+        return Ok(Some(point));
     }
     fetch_from_tiantian_jsonp(code).await
 }
@@ -381,17 +483,21 @@ async fn fetch_from_yahoo(symbol: &str) -> Result<Option<f64>> {
 /// - 纯数字6位: 国内基金，使用天天基金接口
 /// - 字母开头: 美股/ETF，使用 Yahoo Finance
 /// - 其他: 尝试 Yahoo Finance
-pub async fn fetch_price(code: &str, category: &str) -> Result<Option<f64>> {
+pub async fn fetch_price(code: &str, category: &str) -> Result<Option<PricePoint>> {
     let is_chinese_fund = code.len() == 6 && code.chars().all(|c| c.is_ascii_digit());
 
     if is_chinese_fund || category == "cn_stocks" {
-        if let Some(price) = fetch_from_tiantian(code).await? {
-            return Ok(Some(price));
+        if let Some(point) = fetch_from_tiantian(code).await? {
+            return Ok(Some(point));
         }
         Ok(None)
     } else {
-        // 美股/ETF: 使用 Yahoo Finance
-        fetch_from_yahoo(code).await
+        // 美股/ETF: 使用 Yahoo Finance。实时价的价值日就是抓取日，显式写
+        // `Some(today)`，与「拿不到价值日」的 None（按未更新处理）区分开。
+        Ok(fetch_from_yahoo(code).await?.map(|price| PricePoint {
+            price,
+            as_of: Some(chrono::Local::now().date_naive()),
+        }))
     }
 }
 
@@ -425,12 +531,13 @@ pub async fn update_all_prices(
 
     for (index, pos) in positions.iter().enumerate() {
         match fetch_price(&pos.asset_code, &pos.category).await {
-            Ok(Some(new_price)) => {
+            Ok(Some(point)) => {
                 batch.updates.push(PriceUpdate {
                     asset_code: pos.asset_code.clone(),
                     asset_name: pos.asset_name.clone(),
                     old_price: pos.current_price,
-                    new_price,
+                    new_price: point.price,
+                    as_of: point.as_of,
                     source: if pos.asset_code.len() == 6
                         && pos.asset_code.chars().all(|c| c.is_ascii_digit())
                     {
@@ -651,5 +758,86 @@ mod tests {
             rows.iter()
                 .all(|row| row.suggested == Some("counter_cyclical"))
         );
+    }
+
+    #[test]
+    fn 基金报价解析优先估值并保留净值日期() {
+        // 2026-12-08 实测 007605 的返回：当日估值字段为空，回落净值 + 净值日期。
+        let json = serde_json::json!({
+            "FCODE": "007605",
+            "SHORTNAME": "嘉实沪深300红利低波动ETF联接A",
+            "PDATE": "2026-12-07",
+            "NAV": "1.3343",
+            "NAVCHGRT": "0.79",
+            "GSZ": null,
+            "GSZZL": null,
+            "GZTIME": null
+        });
+        let quote = parse_fund_quote(&json).expect("应能解析净值");
+        assert_eq!(quote.code, "007605");
+        assert_eq!(quote.price, 1.3343);
+        assert_eq!(quote.change_percent, Some(0.79));
+        assert_eq!(quote.as_of, "2026-12-07");
+        assert!(!quote.is_estimate);
+
+        // 盘中估值优先；涨跌幅可以是负数。
+        let json = serde_json::json!({
+            "FCODE": "007605",
+            "SHORTNAME": "嘉实沪深300红利低波动ETF联接A",
+            "PDATE": "2026-12-07",
+            "NAV": "1.3343",
+            "NAVCHGRT": "0.79",
+            "GSZ": "1.3450",
+            "GSZZL": "-1.12",
+            "GZTIME": "2026-12-08 14:30"
+        });
+        let quote = parse_fund_quote(&json).expect("应能解析估值");
+        assert_eq!(quote.price, 1.3450);
+        assert_eq!(quote.change_percent, Some(-1.12));
+        assert_eq!(quote.as_of, "2026-12-08 14:30");
+        assert!(quote.is_estimate);
+    }
+
+    #[test]
+    fn 基金报价缺净值时返回空而不是零() {
+        let json = serde_json::json!({
+            "FCODE": "999999",
+            "SHORTNAME": "不存在",
+            "PDATE": "",
+            "NAV": null
+        });
+        assert!(parse_fund_quote(&json).is_none());
+    }
+
+    #[test]
+    fn 报价日期解析支持净值日与估值时刻() {
+        let nav = chrono::NaiveDate::from_ymd_opt(2026, 12, 4).expect("日期");
+        assert_eq!(parse_quote_date("2026-12-04"), Some(nav));
+        assert_eq!(
+            parse_quote_date("2026-12-08 14:30"),
+            chrono::NaiveDate::from_ymd_opt(2026, 12, 8)
+        );
+        assert_eq!(parse_quote_date(""), None);
+        assert_eq!(parse_quote_date("--"), None);
+    }
+
+    #[test]
+    fn 天天基金兜底解析估值日期且无日期不冒充今天() {
+        // 估值优先，日期取 gztime。
+        let text = r#"jsonpgz({"fundcode":"020972","name":"测试","jzrq":"2026-12-05","dwjz":"1.2000","gsz":"1.2100","gszzl":"0.83","gztime":"2026-12-08 14:30"});"#;
+        let point = parse_tiantian_jsonp(text).expect("应解析估值");
+        assert_eq!(point.price, 1.2100);
+        assert_eq!(point.as_of, chrono::NaiveDate::from_ymd_opt(2026, 12, 8));
+
+        // 没有估值时回落净值，日期取 jzrq。
+        let text = r#"jsonpgz({"fundcode":"020972","name":"测试","jzrq":"2026-12-05","dwjz":"1.2000","gsz":""});"#;
+        let point = parse_tiantian_jsonp(text).expect("应解析净值");
+        assert_eq!(point.price, 1.2000);
+        assert_eq!(point.as_of, chrono::NaiveDate::from_ymd_opt(2026, 12, 5));
+
+        // 接口没给日期时必须留 None：绝不按今天记账。
+        let text = r#"jsonpgz({"fundcode":"020972","name":"测试","dwjz":"1.2000"});"#;
+        let point = parse_tiantian_jsonp(text).expect("应解析净值");
+        assert_eq!(point.as_of, None);
     }
 }

@@ -7,7 +7,59 @@
 
 use gpui_kit::*;
 
-use super::theme::DIVIDER;
+use super::theme::{DIVIDER, TEXT_TERTIARY};
+
+/// 纵轴三档刻度：min / mid / max。抽成纯函数，单测锁住「刻度必须等于
+/// 传入数据的极值」，防止回归成「画了线没写字」。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct AxisTicks {
+    pub min: f64,
+    pub mid: f64,
+    pub max: f64,
+}
+
+pub(crate) fn axis_ticks(values: &[f64]) -> Option<AxisTicks> {
+    if values.len() < 2 {
+        return None;
+    }
+    let min = values.iter().copied().fold(f64::INFINITY, f64::min);
+    let max = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    if !min.is_finite() || !max.is_finite() {
+        return None;
+    }
+    Some(AxisTicks {
+        min,
+        mid: min + (max - min) / 2.0,
+        max,
+    })
+}
+
+/// 坐标轴金额标签：带千分位与两位小数，和 `mns portfolio` 的显示口径一致。
+pub(crate) fn money_label(value: f64) -> String {
+    let negative = value < 0.0;
+    let abs = value.abs();
+    let whole = abs.trunc() as u64;
+    let cents = (abs.fract() * 100.0).round() as u64;
+    let (whole, cents) = if cents == 100 {
+        (whole + 1, 0)
+    } else {
+        (whole, cents)
+    };
+    let digits = whole.to_string();
+    let mut grouped = String::new();
+    for (index, ch) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index) % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(ch);
+    }
+    format!(
+        "{}¥{}.{:02}",
+        if negative { "-" } else { "" },
+        grouped,
+        cents
+    )
+}
 
 /// A canvas that fills the box it is given.
 ///
@@ -26,21 +78,29 @@ fn filled_canvas<T: 'static>(
     canvas(prepaint, paint).size_full()
 }
 
-/// Filled area + 2px stroke + end marker, with three horizontal gridlines.
+/// Filled area + 2px stroke + end marker, with three labelled gridlines.
+///
+/// 纵轴自动缩放（从 min 起，不从 0 起），但刻度文字与网格线必须同源：
+/// 线画在 `y_at(min/mid/max)` 上，旁边写出对应金额；刻度金额本身已经
+/// 说明起点，不再额外加解释性文字。
 pub fn area_chart(values: Vec<f64>, height: f32, color: u32) -> Div {
     div().w_full().h(px(height)).child(filled_canvas(
         move |bounds, _, _| bounds,
-        move |bounds, _paint_bounds, window, _| paint_area(bounds, &values, color, true, window),
+        move |bounds, _paint_bounds, window, cx| paint_area(bounds, &values, color, window, cx),
     ))
 }
 
-fn paint_area(bounds: Bounds<Pixels>, values: &[f64], color: u32, grid: bool, window: &mut Window) {
-    if values.len() < 2 {
+fn paint_area(
+    bounds: Bounds<Pixels>,
+    values: &[f64],
+    color: u32,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let Some(ticks) = axis_ticks(values) else {
         return;
-    }
-    let min = values.iter().copied().fold(f64::INFINITY, f64::min);
-    let max = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    let span = (max - min).max(1e-9);
+    };
+    let span = (ticks.max - ticks.min).max(1e-9);
 
     let width: f32 = bounds.size.width.into();
     let height: f32 = bounds.size.height.into();
@@ -49,31 +109,38 @@ fn paint_area(bounds: Bounds<Pixels>, values: &[f64], color: u32, grid: bool, wi
     if width <= 1.0 || height <= 1.0 {
         return;
     }
+
+    // 左侧留 56px 放金额刻度；绘图区从刻度右侧开始，曲线不再压住文字。
+    const GUTTER: f32 = 56.0;
+    let plot_left = left + GUTTER;
+    let plot_width = width - GUTTER;
+    if plot_width <= 8.0 {
+        return;
+    }
     let pad_y = height * 0.10;
     let usable = (height - pad_y * 2.0).max(1.0);
     let last = values.len() - 1;
 
-    let x_at = |index: usize| left + width * (index as f32 / last as f32);
-    let y_at = |value: f64| top + pad_y + usable * (1.0 - ((value - min) / span) as f32);
+    let x_at = |index: usize| plot_left + plot_width * (index as f32 / last as f32);
+    let y_at = |value: f64| top + pad_y + usable * (1.0 - ((value - ticks.min) / span) as f32);
 
-    if grid {
-        for step in 1..5 {
-            let y = top + height * step as f32 / 5.0;
-            let mut line = PathBuilder::stroke(px(1.));
-            line.move_to(point(px(left), px(y)));
-            line.line_to(point(px(left + width), px(y)));
-            if let Ok(path) = line.build() {
-                window.paint_path(path, rgb(DIVIDER));
-            }
+    // 网格线与刻度同源：三条线分别对应 max / mid / min。
+    for value in [ticks.max, ticks.mid, ticks.min] {
+        let y = y_at(value);
+        let mut line = PathBuilder::stroke(px(1.));
+        line.move_to(point(px(plot_left), px(y)));
+        line.line_to(point(px(plot_left + plot_width), px(y)));
+        if let Ok(path) = line.build() {
+            window.paint_path(path, rgb(DIVIDER));
         }
     }
 
     let mut area = PathBuilder::fill();
-    area.move_to(point(px(left), px(top + height)));
+    area.move_to(point(px(plot_left), px(top + height)));
     for (index, value) in values.iter().enumerate() {
         area.line_to(point(px(x_at(index)), px(y_at(*value))));
     }
-    area.line_to(point(px(left + width), px(top + height)));
+    area.line_to(point(px(plot_left + plot_width), px(top + height)));
     area.close();
     if let Ok(path) = area.build() {
         // A vertical wash keeps the curve readable without flattening the card
@@ -95,6 +162,20 @@ fn paint_area(bounds: Bounds<Pixels>, values: &[f64], color: u32, grid: bool, wi
         window.paint_path(path, rgb(color));
     }
 
+    // 左侧金额刻度：右对齐到绘图区左边缘，三档与网格线逐条对齐。
+    for value in [ticks.max, ticks.mid, ticks.min] {
+        paint_chart_text(
+            window,
+            cx,
+            &money_label(value),
+            left,
+            y_at(value) - 6.0,
+            GUTTER - 6.0,
+            TEXT_TERTIARY,
+            TextAlign::Right,
+        );
+    }
+
     // End marker so the eye lands on "now", not on the curve's shape.
     let end_x = x_at(last);
     let end_y = y_at(values[last]);
@@ -108,6 +189,58 @@ fn paint_area(bounds: Bounds<Pixels>, values: &[f64], color: u32, grid: bool, wi
     if let Ok(path) = inner.build() {
         window.paint_path(path, rgb(0xffffff));
     }
+
+    // 末点金额：右对齐收在绘图区右边缘，放在点的上方；贴顶时改放下方。
+    let label_width = 96.0;
+    let label_y = if end_y - 15.0 > top + 1.0 {
+        end_y - 15.0
+    } else {
+        end_y + 4.0
+    };
+    paint_chart_text(
+        window,
+        cx,
+        &money_label(values[last]),
+        plot_left + plot_width - label_width,
+        label_y,
+        label_width,
+        color,
+        TextAlign::Right,
+    );
+}
+
+/// 在 canvas 里画一行 11px 文本。主轴刻度与末点金额共用，样式保持一致。
+fn paint_chart_text(
+    window: &mut Window,
+    cx: &mut App,
+    text: &str,
+    x: f32,
+    y: f32,
+    width: f32,
+    color: u32,
+    align: TextAlign,
+) {
+    if text.is_empty() || width <= 1.0 {
+        return;
+    }
+    let run = TextRun {
+        len: text.len(),
+        font: Font::default(),
+        color: rgb(color).into(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let text_system = window.text_system().clone();
+    let line = text_system.shape_line(text.to_string().into(), px(11.), &[run], None);
+    let _ = line.paint(
+        point(px(x), px(y)),
+        px(11.),
+        align,
+        Some(px(width)),
+        window,
+        cx,
+    );
 }
 
 fn ring_points(cx: f32, cy: f32, radius: f32) -> Vec<Point<Pixels>> {
@@ -333,5 +466,30 @@ mod layout_tests {
              collapses to zero height and paint_area draws nothing"
         );
         assert!((width - 300.).abs() < 1., "canvas is {width}px wide");
+    }
+
+    #[test]
+    fn 纵轴刻度必须等于传入数据的极值() {
+        let values = vec![9437.98, 9600.0, 9865.57];
+        let ticks = super::axis_ticks(&values).expect("两个点以上就有刻度");
+        assert!((ticks.min - 9437.98).abs() < 1e-9, "min 必须取数据最小值");
+        assert!((ticks.max - 9865.57).abs() < 1e-9, "max 必须取数据最大值");
+        assert!(
+            (ticks.mid - (9437.98 + 9865.57) / 2.0).abs() < 1e-9,
+            "mid 取极值中点"
+        );
+        // 标签含极值金额，防止回归成「画了线没写字」。
+        assert_eq!(super::money_label(ticks.min), "¥9,437.98");
+        assert_eq!(super::money_label(ticks.max), "¥9,865.57");
+    }
+
+    #[test]
+    fn 金额标签带千分位且与总资产逐位一致() {
+        assert_eq!(super::money_label(9691.86), "¥9,691.86");
+        assert_eq!(super::money_label(0.0), "¥0.00");
+        assert_eq!(super::money_label(-1234.5), "-¥1,234.50");
+        // 单点或空数据不画刻度，也不生成假标签。
+        assert!(super::axis_ticks(&[1.0]).is_none());
+        assert!(super::axis_ticks(&[]).is_none());
     }
 }

@@ -45,10 +45,27 @@ pub struct PlanBrief {
     pub current_risk_pct: f64,
     pub target_risk_pct: f64,
     pub band_pp: f64,
+    /// 本月执行卡可执行买入合计
     pub total_buy: f64,
+    /// 再平衡诊断卖出（需确认，不是执行额）
     pub total_sell: f64,
-    /// 计划里是否有达到最小金额的买卖腿（`PlanView::has_orders`）。
+    /// 计划里是否有达到最小金额的执行腿（`ExecutionView::has_orders`）。
     pub has_orders: bool,
+    /// 本月预算 min(月投入, 现金)
+    #[serde(default)]
+    pub budget: f64,
+    /// 本月自然月已执行买入
+    #[serde(default)]
+    pub month_bought: f64,
+    /// 本月计划 - 已执行
+    #[serde(default)]
+    pub month_gap: f64,
+    /// 再平衡诊断：回到目标所需买入
+    #[serde(default)]
+    pub diagnostic_buy: f64,
+    /// 诊断买入里本月执行卡实际覆盖的部分（只算低于带宽的腿）
+    #[serde(default)]
+    pub diagnostic_covered: f64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -68,13 +85,18 @@ impl BriefData {
             total_assets: snapshot.total_assets,
             xirr: snapshot.xirr,
             risk_weight_pct: snapshot.risk_weight_pct(),
-            plan: snapshot.plan.as_ref().map(|plan| PlanBrief {
-                current_risk_pct: plan.current_risk_pct,
-                target_risk_pct: plan.target_risk_pct,
-                band_pp: plan.band_pp,
-                total_buy: plan.total_buy,
-                total_sell: plan.total_sell,
-                has_orders: plan.has_orders(),
+            plan: snapshot.execution.as_ref().map(|card| PlanBrief {
+                current_risk_pct: card.current_risk_pct,
+                target_risk_pct: card.target_risk_pct,
+                band_pp: card.band_pp,
+                total_buy: card.total_buy,
+                total_sell: card.diagnostic_sell,
+                has_orders: card.has_orders(),
+                budget: card.budget,
+                month_bought: card.month_bought,
+                month_gap: card.month_gap,
+                diagnostic_buy: card.diagnostic_buy,
+                diagnostic_covered: card.diagnostic_covered(),
             }),
             signal: snapshot.signal.as_ref().map(|signal| SignalBrief {
                 effective_score: signal.effective_score,
@@ -127,6 +149,11 @@ mod tests {
                 total_buy: 3000.0,
                 total_sell: 0.0,
                 has_orders: true,
+                budget: 3000.0,
+                month_bought: 0.0,
+                month_gap: 3000.0,
+                diagnostic_buy: 3000.0,
+                diagnostic_covered: 0.0,
             }),
             signal: Some(SignalBrief {
                 effective_score: 23.0,

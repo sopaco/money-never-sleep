@@ -292,6 +292,10 @@ fn wake(ledger: Option<String>) -> Result<()> {
         return Ok(());
     }
 
+    // 本地判定前先做与守护进程相同的过期检查：到点 24h 未处理的任务
+    // 归档为「已过期未处理」，报告的变化行才有事实可引用。
+    orchestrator::expire_tasks(now);
+
     // 与守护进程同一条事实路径（`orchestrator::ledger_facts`）：谁判定谁
     // 计算，审计复算与常驻判定看到的是同一套事实，含价格新鲜度闸门。
     let base = money_never_sleep::butler::orchestrator::ledger_facts(now);
@@ -537,7 +541,13 @@ fn list_tasks() -> Result<()> {
         for task in leftover {
             let status = match task.state {
                 money_never_sleep::butler::TaskState::Done => "完成",
-                money_never_sleep::butler::TaskState::Dropped => "作废",
+                money_never_sleep::butler::TaskState::Dropped => {
+                    if task.finished_at.is_some_and(|at| task.is_expired(at)) {
+                        "已过期未处理"
+                    } else {
+                        "已取消"
+                    }
+                }
                 money_never_sleep::butler::TaskState::Pending => "待执行",
             };
             println!("  {} [{}] {}", task.id, status, task.intent);
@@ -546,16 +556,18 @@ fn list_tasks() -> Result<()> {
     if !butler.tasks.archived.is_empty() {
         println!("已归档（保留 7 天）：");
         for task in &butler.tasks.archived {
-            println!(
-                "  {} [{}] {}",
-                task.id,
-                match task.state {
-                    money_never_sleep::butler::TaskState::Done => "完成",
-                    money_never_sleep::butler::TaskState::Dropped => "作废",
-                    money_never_sleep::butler::TaskState::Pending => "待执行",
-                },
-                task.intent
-            );
+            let status = match task.state {
+                money_never_sleep::butler::TaskState::Done => "完成",
+                money_never_sleep::butler::TaskState::Dropped => {
+                    if task.finished_at.is_some_and(|at| task.is_expired(at)) {
+                        "已过期未处理"
+                    } else {
+                        "已取消"
+                    }
+                }
+                money_never_sleep::butler::TaskState::Pending => "待执行",
+            };
+            println!("  {} [{}] {}", task.id, status, task.intent);
         }
     }
     Ok(())
