@@ -38,6 +38,13 @@ BUNDLE_ID="${BUNDLE_ID:-com.sopaco.mns}"
 VERSION="$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\(.*\)"/\1/p' Cargo.toml | head -1)"
 DIST="$ROOT/target/dist"
 
+# 打包用 `release-package` 档：与 release 同优化，但保留调试映射（debug=1,
+# strip=none），dsymutil 才能抽出 dSYM。最终二进制在拷贝进 .app 之后手工
+# strip——`[profile.release] strip = true` 会把调试映射一起删掉，那样就再也
+# 生成不出 dSYM 了（实测 dsymutil 会报 "no debug symbols in executable"）。
+PROFILE="release-package"
+PROFILE_DIR="release-package"
+
 # Apple spells the architecture arm64, Rust spells it aarch64. The DMG name
 # should use Apple's spelling so users know which build they downloaded.
 arch_name() {
@@ -63,37 +70,37 @@ if [[ -z "$VERSION" ]]; then
 fi
 
 if [[ -n "${TARGET:-}" ]]; then
-    echo "==> building $EXECUTABLE $VERSION ($ARCH, release, $TARGET)"
-    cargo build --release --features gui --bin "$EXECUTABLE" --target "$TARGET"
-    BIN="$ROOT/target/$TARGET/release/$EXECUTABLE"
-    echo "==> building $CLI $VERSION ($ARCH, release, $TARGET)"
-    cargo build --release --bin "$CLI" --target "$TARGET"
-    CLI_BIN="$ROOT/target/$TARGET/release/$CLI"
-    echo "==> building $HELP $VERSION ($ARCH, release, $TARGET)"
-    cargo build --release --features gui --bin "$HELP" --target "$TARGET"
-    HELP_BIN="$ROOT/target/$TARGET/release/$HELP"
-    echo "==> building $BUTLER $VERSION ($ARCH, release, $TARGET)"
-    cargo build --release --bin "$BUTLER" --target "$TARGET"
-    BUTLER_BIN="$ROOT/target/$TARGET/release/$BUTLER"
-    echo "==> building $BUTLERD $VERSION ($ARCH, release, $TARGET)"
-    cargo build --release --features agent --bin "$BUTLERD" --target "$TARGET"
-    BUTLERD_BIN="$ROOT/target/$TARGET/release/$BUTLERD"
+    echo "==> building $EXECUTABLE $VERSION ($ARCH, $PROFILE, $TARGET)"
+    cargo build --profile "$PROFILE" --features gui --bin "$EXECUTABLE" --target "$TARGET"
+    BIN="$ROOT/target/$TARGET/$PROFILE_DIR/$EXECUTABLE"
+    echo "==> building $CLI $VERSION ($ARCH, $PROFILE, $TARGET)"
+    cargo build --profile "$PROFILE" --bin "$CLI" --target "$TARGET"
+    CLI_BIN="$ROOT/target/$TARGET/$PROFILE_DIR/$CLI"
+    echo "==> building $HELP $VERSION ($ARCH, $PROFILE, $TARGET)"
+    cargo build --profile "$PROFILE" --features gui --bin "$HELP" --target "$TARGET"
+    HELP_BIN="$ROOT/target/$TARGET/$PROFILE_DIR/$HELP"
+    echo "==> building $BUTLER $VERSION ($ARCH, $PROFILE, $TARGET)"
+    cargo build --profile "$PROFILE" --bin "$BUTLER" --target "$TARGET"
+    BUTLER_BIN="$ROOT/target/$TARGET/$PROFILE_DIR/$BUTLER"
+    echo "==> building $BUTLERD $VERSION ($ARCH, $PROFILE, $TARGET)"
+    cargo build --profile "$PROFILE" --features agent --bin "$BUTLERD" --target "$TARGET"
+    BUTLERD_BIN="$ROOT/target/$TARGET/$PROFILE_DIR/$BUTLERD"
 else
-    echo "==> building $EXECUTABLE $VERSION ($ARCH, release)"
-    cargo build --release --features gui --bin "$EXECUTABLE"
-    BIN="$ROOT/target/release/$EXECUTABLE"
-    echo "==> building $CLI $VERSION ($ARCH, release)"
-    cargo build --release --bin "$CLI"
-    CLI_BIN="$ROOT/target/release/$CLI"
-    echo "==> building $HELP $VERSION ($ARCH, release)"
-    cargo build --release --features gui --bin "$HELP"
-    HELP_BIN="$ROOT/target/release/$HELP"
-    echo "==> building $BUTLER $VERSION ($ARCH, release)"
-    cargo build --release --bin "$BUTLER"
-    BUTLER_BIN="$ROOT/target/release/$BUTLER"
-    echo "==> building $BUTLERD $VERSION ($ARCH, release)"
-    cargo build --release --features agent --bin "$BUTLERD"
-    BUTLERD_BIN="$ROOT/target/release/$BUTLERD"
+    echo "==> building $EXECUTABLE $VERSION ($ARCH, $PROFILE)"
+    cargo build --profile "$PROFILE" --features gui --bin "$EXECUTABLE"
+    BIN="$ROOT/target/$PROFILE_DIR/$EXECUTABLE"
+    echo "==> building $CLI $VERSION ($ARCH, $PROFILE)"
+    cargo build --profile "$PROFILE" --bin "$CLI"
+    CLI_BIN="$ROOT/target/$PROFILE_DIR/$CLI"
+    echo "==> building $HELP $VERSION ($ARCH, $PROFILE)"
+    cargo build --profile "$PROFILE" --features gui --bin "$HELP"
+    HELP_BIN="$ROOT/target/$PROFILE_DIR/$HELP"
+    echo "==> building $BUTLER $VERSION ($ARCH, $PROFILE)"
+    cargo build --profile "$PROFILE" --bin "$BUTLER"
+    BUTLER_BIN="$ROOT/target/$PROFILE_DIR/$BUTLER"
+    echo "==> building $BUTLERD $VERSION ($ARCH, $PROFILE)"
+    cargo build --profile "$PROFILE" --features agent --bin "$BUTLERD"
+    BUTLERD_BIN="$ROOT/target/$PROFILE_DIR/$BUTLERD"
 fi
 
 for artifact in "$BIN" "$CLI_BIN" "$HELP_BIN" "$BUTLER_BIN" "$BUTLERD_BIN"; do
@@ -103,9 +110,11 @@ for artifact in "$BIN" "$CLI_BIN" "$HELP_BIN" "$BUTLER_BIN" "$BUTLERD_BIN"; do
     fi
 done
 
-# The CLI is built with default features on purpose: it must be byte-identical
-# to the standalone CLI users get from `cargo build --release --bin mns`, not a
-# GUI-linked copy. That costs one extra lib compile per packaging run.
+# The CLI is built with default features on purpose: it ships the same code as
+# a standalone `cargo build --release --bin mns`, not a GUI-linked copy. The one
+# difference is the final size pass: the bundled copy is stripped by hand so the
+# dSYM above still matches it (Cargo's link-time strip would delete the debug
+# map first). That costs one extra lib compile per packaging run.
 #
 # A cross-compiled CLI cannot be executed here, so the version gate only runs
 # when the artifact matches the host architecture.
@@ -119,6 +128,25 @@ if [[ "$ARCH" == "$HOST_ARCH" ]]; then
 else
     echo "==> skipping CLI version gate ($ARCH build on $HOST_ARCH host)"
 fi
+
+# dSYM 归档：和 DMG 同版本留档，**不放进包内**（调试资料不该给用户）。
+#
+# macOS 的崩溃报告（.ips）只带地址，靠 dSYM 才能还原函数名与行号；而发布
+# 二进制在下面会被 strip，符号表不再可用。所以必须在 strip 之前抽取。
+# 失败只警告：没有 dSYM 的版本照样能跑，只是崩溃栈只剩地址，发版不该被
+# 调试资料挡住。
+DSYM_DIR="$DIST/dSYM/$VERSION"
+echo "==> 归档 dSYM（$DSYM_DIR）"
+mkdir -p "$DSYM_DIR"
+for artifact in "$BIN" "$CLI_BIN" "$HELP_BIN" "$BUTLER_BIN" "$BUTLERD_BIN"; do
+    name="$(basename "$artifact")"
+    if dsymutil "$artifact" -o "$DSYM_DIR/$name.dSYM"; then
+        echo "    ✓ $name.dSYM"
+    else
+        rm -rf "$DSYM_DIR/$name.dSYM"
+        echo "    ⚠️  $name 的 dSYM 抽取失败：该版本崩溃栈只能看地址" >&2
+    fi
+done
 
 # The deployment target actually baked into the binary is the only honest
 # source for LSMinimumSystemVersion; a lower value crashes on launch, a higher
@@ -189,6 +217,14 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
+
+# 最终裁剪：打包档为了 dSYM 保留了调试映射，体积与未优化时接近；符号已经
+# 抽成 dSYM，这里才删。`strip` 不改 LC_UUID，所以 dSYM 仍与发布二进制对应。
+# 失败只警告：没裁剪的二进制更大但功能相同，不该挡住发版。
+for artifact in "$EXECUTABLE" "$CLI" "$HELP" "$BUTLER" "$BUTLERD"; do
+    strip "$APP/Contents/MacOS/$artifact" \
+        || echo "⚠️  strip 失败（$artifact）：产物偏大但可用" >&2
+done
 
 # Signing identity: ad-hoc by default. Hardened runtime is only meaningful with
 # a real certificate, so it is enabled together with Developer ID.

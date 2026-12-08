@@ -137,3 +137,21 @@ gpui-tray = { version = "0.3.0", optional = true, default-features = false, feat
 # Only used to turn on `gpui-pre/test-support` for headless layout tests; the
 # version range matches gpui-kit's own pin so Cargo unifies both.
 gpui-pre = { version = "0.3", optional = true, default-features = false }
+
+# --- 发布产物体积 -------------------------------------------------------------
+# release 默认不 strip：`mns-gui` 里约 10MB 是符号表（8 万个符号），而 macOS
+# 的崩溃符号化靠 dSYM，不靠二进制内符号。`strip = true` 关掉它们，五个
+# 可执行文件合计约 -22%（36.9MB → 28.3MB 的 GUI 最明显）。
+#
+# 不在这里开 LTO：`lto = "fat"` 让每次改一行都要全量重链，收益 16 个百分点
+# 值不值要单独评估；strip 与优化级别无关，构建耗时基本不变。
+[profile.release]
+strip = true
+
+# 打包专用档：与 release 同优化，但保留调试映射供 dsymutil 抽 dSYM；
+# 二进制体积由打包脚本在签名前手工 strip。普通 `cargo build --release`
+# 不受影响（仍是 strip=true）。
+[profile.release-package]
+inherits = "release"
+strip = "none"
+debug = 1
