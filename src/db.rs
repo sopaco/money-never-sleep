@@ -52,6 +52,21 @@ pub struct PortfolioSnapshotRow {
     pub total_value: f64,
 }
 
+/// 要写入的当日资产曲线快照（`portfolio_snapshots` 一行）。
+///
+/// 与读档用的 [`PortfolioSnapshotRow`] 分开：写入还要带当日决策分数，
+/// 读档不需要；两者字段含义相同但用途不同，混用会让读路径平白多一个
+/// 永远为 None 的字段。
+#[derive(Debug, Clone, Copy)]
+pub struct DailySnapshot {
+    pub date: chrono::NaiveDate,
+    pub cash: f64,
+    pub holdings_value: f64,
+    pub total_value: f64,
+    /// 当日决策分数（降级时即降级所用的分数）
+    pub fear_score: Option<f64>,
+}
+
 pub struct Database {
     conn: Connection,
 }
@@ -87,6 +102,93 @@ fn resolve_trade_date(on: Option<chrono::NaiveDate>) -> Result<String> {
     Ok(day.format("%Y-%m-%d").to_string())
 }
 
+/// 一条价格的两处写入：positions 的现行价 + price_history 的逐日记录。
+///
+/// 收 `&Connection` 而不是 `&Database`：单条更新走 autocommit，批量更新
+/// 把事务句柄（`Transaction` 解引用到 `Connection`）传进来，于是 SQL 与
+/// 「未找到资产」判定只有一份，单条/批量不会算出两种口径。
+fn write_price(
+    conn: &Connection,
+    code: &str,
+    price: f64,
+    as_of: Option<chrono::NaiveDate>,
+) -> Result<()> {
+    let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let rows = conn.execute(
+        "UPDATE positions SET current_price = ?, updated_at = ? WHERE asset_code = ?",
+        params![price, now, code],
+    )?;
+    if rows == 0 {
+        anyhow::bail!("未找到资产: {}", code);
+    }
+    // C4 价格历史积累：任何价格落库（update-prices 批量 / mns price 手动）
+    // 同价 upsert 进 price_history，趋势锚的 12 个月倒计时由此开始走。
+    // 同日重跑覆盖而非重复（当日终态语义，与 portfolio_snapshots 一致）。
+    //
+    // `as_of = None` **必须写成 NULL，不能落成今天**：手动价、天天基金
+    // JSONP 兜底、升级前的老记录都拿不到可靠价值日，落成今天会让滞后
+    // 净值重新冒充「今日涨跌」。NULL 的语义是「不知道，按未更新处理」。
+    let today = Local::now().date_naive();
+    let nav_date = as_of.map(|day| day.format("%Y-%m-%d").to_string());
+    conn.execute(
+        "INSERT INTO price_history (asset_code, price, price_date, nav_date) VALUES (?, ?, ?, ?)
+         ON CONFLICT(asset_code, price_date) DO UPDATE SET
+            price = excluded.price,
+            nav_date = excluded.nav_date",
+        params![code, price, today.format("%Y-%m-%d").to_string(), nav_date],
+    )?;
+    Ok(())
+}
+
+/// 写入一天的资产曲线快照（同日重跑覆盖，保持「当日终态」语义）。
+///
+/// 与 `write_leg_snapshots` 一样收 `&Connection`：单表写入走 autocommit，
+/// [`Database::record_daily_snapshots`] 把同一个事务句柄传进来，两处共用
+/// 一份 SQL。
+fn write_portfolio_snapshot(conn: &Connection, snapshot: &DailySnapshot) -> Result<()> {
+    conn.execute(
+        "INSERT INTO portfolio_snapshots (snap_date, cash, holdings_value, total_value, fear_score, updated_at)
+         VALUES (?, ?, ?, ?, ?, datetime('now'))
+         ON CONFLICT(snap_date) DO UPDATE SET
+            cash = excluded.cash,
+            holdings_value = excluded.holdings_value,
+            total_value = excluded.total_value,
+            fear_score = excluded.fear_score,
+            updated_at = excluded.updated_at",
+        params![
+            snapshot.date.format("%Y-%m-%d").to_string(),
+            snapshot.cash,
+            snapshot.holdings_value,
+            snapshot.total_value,
+            snapshot.fear_score
+        ],
+    )?;
+    Ok(())
+}
+
+/// 写入一天的腿快照。空列表不写任何行（没有持仓时报告仍会写资产快照）。
+fn write_leg_snapshots(
+    conn: &Connection,
+    date: chrono::NaiveDate,
+    rows: &[LegSnapshot],
+) -> Result<()> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let date = date.format("%Y-%m-%d").to_string();
+    for row in rows {
+        conn.execute(
+            "INSERT INTO leg_snapshots (snap_date, category, value, drift_pp)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT(snap_date, category) DO UPDATE SET
+                value = excluded.value,
+                drift_pp = excluded.drift_pp",
+            params![date, row.category, row.value, row.drift_pp],
+        )?;
+    }
+    Ok(())
+}
+
 impl Database {
     pub fn open() -> Result<Self> {
         Self::open_at(&crate::config::AppConfig::db_path()?)
@@ -117,6 +219,15 @@ impl Database {
     }
 
     fn open_read_only_at(path: &std::path::Path) -> Result<Self> {
+        // 只读连接不能建表，所以「库不存在」与「库存在但没初始化过」都要
+        // 在打开前变成一句人话；否则用户会看到 `unable to open database
+        // file` 或 `no such table: positions`，那不是给用户看的信息。
+        if !path.exists() {
+            anyhow::bail!(
+                "还没有账本：{} 不存在。先运行 `mns init` 初始化，或用 `mns cash deposit` 记一笔入金。",
+                path.display()
+            );
+        }
         let conn = Connection::open_with_flags(
             path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -126,7 +237,25 @@ impl Database {
         // 等待而不是立刻报错。
         conn.busy_timeout(std::time::Duration::from_secs(5))
             .context("设置 busy_timeout 失败")?;
-        Ok(Self { conn })
+        let db = Self { conn };
+        db.ensure_initialized()?;
+        Ok(db)
+    }
+
+    /// 只读连接的第一步：确认这个库真的初始化过。
+    ///
+    /// `Database::open()` 会顺手建表，只读连接不会——空库上直接查询只会抛
+    /// `no such table`。在连接层把这件事判掉，错误能落到「先 mns init」。
+    fn ensure_initialized(&self) -> Result<()> {
+        let initialized: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'positions')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !initialized {
+            anyhow::bail!("账本还没有初始化（库里没有表）。先运行 `mns init`。");
+        }
+        Ok(())
     }
 
     fn init_tables(&self) -> Result<()> {
@@ -388,23 +517,40 @@ impl Database {
         total_value: f64,
         fear_score: Option<f64>,
     ) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO portfolio_snapshots (snap_date, cash, holdings_value, total_value, fear_score, updated_at)
-             VALUES (?, ?, ?, ?, ?, datetime('now'))
-             ON CONFLICT(snap_date) DO UPDATE SET
-                cash = excluded.cash,
-                holdings_value = excluded.holdings_value,
-                total_value = excluded.total_value,
-                fear_score = excluded.fear_score,
-                updated_at = excluded.updated_at",
-            params![
-                date.format("%Y-%m-%d").to_string(),
+        write_portfolio_snapshot(
+            &self.conn,
+            &DailySnapshot {
+                date,
                 cash,
                 holdings_value,
                 total_value,
-                fear_score
-            ],
-        )?;
+                fear_score,
+            },
+        )
+    }
+
+    /// 同一天的两种快照一次写入、一次提交。
+    ///
+    /// 报告路径原来分两次提交（`portfolio_snapshots` 与 `leg_snapshots`），
+    /// 中间还夹一次 `portfolio_tracking_since` 读取。拆开提交除了在 HDD 上
+    /// 多一次 fsync，更麻烦的是可能留下「资产快照今天有了、腿快照还是昨天」
+    /// 的半日状态——「今日变化」读的就是这两张表。合并后，要么两张表一起
+    /// 更新，要么都不动。
+    ///
+    /// 事务里只做写：`date` 传进来前已经算好，读档（tracking_since /
+    /// previous_*）都放在提交之后，避免把全表查询圈进写事务。
+    pub fn record_daily_snapshots(
+        &self,
+        snapshot: &DailySnapshot,
+        legs: &[LegSnapshot],
+    ) -> Result<()> {
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .with_context(|| "开启事务失败")?;
+        write_portfolio_snapshot(&tx, snapshot)?;
+        write_leg_snapshots(&tx, snapshot.date, legs)?;
+        tx.commit().with_context(|| "提交事务失败")?;
         Ok(())
     }
 
@@ -464,21 +610,7 @@ impl Database {
         date: chrono::NaiveDate,
         rows: &[LegSnapshot],
     ) -> Result<()> {
-        if rows.is_empty() {
-            return Ok(());
-        }
-        let date = date.format("%Y-%m-%d").to_string();
-        for row in rows {
-            self.conn.execute(
-                "INSERT INTO leg_snapshots (snap_date, category, value, drift_pp)
-                 VALUES (?, ?, ?, ?)
-                 ON CONFLICT(snap_date, category) DO UPDATE SET
-                    value = excluded.value,
-                    drift_pp = excluded.drift_pp",
-                params![date, row.category, row.value, row.drift_pp],
-            )?;
-        }
-        Ok(())
+        write_leg_snapshots(&self.conn, date, rows)
     }
 
     /// 严格早于 `before` 的最近一份腿快照（报告在写今日快照之后才查询，
@@ -830,35 +962,31 @@ impl Database {
         price: f64,
         as_of: Option<chrono::NaiveDate>,
     ) -> Result<()> {
-        let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-        let rows = self.conn.execute(
-            "UPDATE positions SET current_price = ?, updated_at = ? WHERE asset_code = ?",
-            params![price, now, code],
-        )?;
-        if rows == 0 {
-            anyhow::bail!("未找到资产: {}", code);
+        write_price(&self.conn, code, price, as_of)
+    }
+
+    /// 批量写入价格：整批一个事务、只提交一次。
+    ///
+    /// `mns update-prices` 一次刷新多只基金，逐条写会为每只提交两次
+    /// （positions 与 price_history 各一次），HDD 上每次提交都是一次
+    /// fsync。整批提交把 `2 × 资产数` 次降到 1 次；任何一只失败都整体
+    /// 回滚，不会留下「前几只价格更新了、后几只还是旧价」的中间态。
+    ///
+    /// 每条的写入口径与 [`Database::update_price`] 完全一致（两者共用
+    /// `write_price` 里的同一段 SQL）。参数是 `(代码, 价格, 价值日)`；
+    /// 网络抓价必须在调用**之前**完成，不要把 HTTP 等待圈进事务。
+    pub fn update_prices(&self, updates: &[(&str, f64, Option<chrono::NaiveDate>)]) -> Result<()> {
+        if updates.is_empty() {
+            return Ok(());
         }
-        // C4 价格历史积累：任何价格落库（update-prices 批量 / mns price 手动）
-        // 同价 upsert 进 price_history，趋势锚的 12 个月倒计时由此开始走。
-        // 同日重跑覆盖而非重复（当日终态语义，与 portfolio_snapshots 一致）。
-        //
-        // `as_of = None` **必须写成 NULL，不能落成今天**：手动价、天天基金
-        // JSONP 兜底、升级前的老记录都拿不到可靠价值日，落成今天会让滞后
-        // 净值重新冒充「今日涨跌」。NULL 的语义是「不知道，按未更新处理」。
-        let today = Local::now().date_naive();
-        let nav_date = as_of.map(|day| day.format("%Y-%m-%d").to_string());
-        self.conn.execute(
-            "INSERT INTO price_history (asset_code, price, price_date, nav_date) VALUES (?, ?, ?, ?)
-             ON CONFLICT(asset_code, price_date) DO UPDATE SET
-                price = excluded.price,
-                nav_date = excluded.nav_date",
-            params![
-                code,
-                price,
-                today.format("%Y-%m-%d").to_string(),
-                nav_date
-            ],
-        )?;
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .with_context(|| "开启事务失败")?;
+        for (code, price, as_of) in updates {
+            write_price(&tx, code, *price, *as_of)?;
+        }
+        tx.commit().with_context(|| "提交事务失败")?;
         Ok(())
     }
 
@@ -1124,8 +1252,98 @@ mod tests {
         drop(reader);
 
         // 库不存在时只读打开失败：调用方按「暂无账本」处理，而不是拿到空库。
+        // 错误必须是给用户看的（先 mns init），不能是事务层的裸 SQL 错误。
         let missing = scratch_db("missing");
-        assert!(Database::open_read_only_at(&missing).is_err());
+        let error = match Database::open_read_only_at(&missing) {
+            Ok(_) => panic!("库不存在应失败，却拿到了连接"),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("mns init"),
+            "错误应指向初始化命令，实际: {error}"
+        );
+
+        // 库文件存在但从未初始化（0 字节）：同样应是「先 mns init」，而不是
+        // 后续查询抛 `no such table: positions`。
+        let empty = scratch_db("empty");
+        std::fs::write(&empty, b"").expect("建空文件");
+        let error = match Database::open_read_only_at(&empty) {
+            Ok(_) => panic!("空库应失败，却拿到了连接"),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("mns init"),
+            "空库错误应指向初始化命令，实际: {error}"
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    fn seeded_price_db(name: &str) -> (Database, std::path::PathBuf) {
+        let path = scratch_db(name);
+        let db = Database::open_at(&path).expect("打开临时库");
+        for (code, price) in [("018966", 1.0), ("539001", 1.0)] {
+            db.conn
+                .execute(
+                    "INSERT INTO positions
+                        (asset_code, asset_name, category, shares, cost_price, current_price, first_buy_date)
+                     VALUES (?, ?, 'us_stocks', 10.0, 1.0, ?, '2026-11-01')",
+                    params![code, code, price],
+                )
+                .expect("insert position");
+        }
+        (db, path)
+    }
+
+    fn price_of(db: &Database, code: &str) -> f64 {
+        db.conn
+            .query_row(
+                "SELECT current_price FROM positions WHERE asset_code = ?",
+                params![code],
+                |row| row.get(0),
+            )
+            .expect("读现价")
+    }
+
+    #[test]
+    fn 批量写价一次提交且失败整批回滚() {
+        let (db, path) = seeded_price_db("batch");
+        let today = Local::now().date_naive();
+
+        db.update_prices(&[("018966", 2.0, Some(today)), ("539001", 3.0, Some(today))])
+            .expect("批量写价");
+        assert!((price_of(&db, "018966") - 2.0).abs() < 1e-9);
+        assert!((price_of(&db, "539001") - 3.0).abs() < 1e-9);
+
+        // 第二只不存在：整批回滚。第一只不能停在 9.0，price_history 也不能
+        // 留下这一轮的记录——否则就是「价格更新了、另一只没更新」的中间态。
+        let error = db
+            .update_prices(&[("018966", 9.0, Some(today)), ("999999", 9.0, Some(today))])
+            .expect_err("未知代码应报错");
+        assert!(error.to_string().contains("未找到资产"), "实际: {error}");
+        assert!(
+            (price_of(&db, "018966") - 2.0).abs() < 1e-9,
+            "回滚后应保持原价"
+        );
+        let recorded: f64 = db
+            .conn
+            .query_row(
+                "SELECT price FROM price_history WHERE asset_code = '018966' AND price_date = ?",
+                params![today.format("%Y-%m-%d").to_string()],
+                |row| row.get(0),
+            )
+            .expect("读价格历史");
+        assert!(
+            (recorded - 2.0).abs() < 1e-9,
+            "回滚后历史价应保持 2.0，实际 {recorded}"
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn 空批次不写库也不报错() {
+        let (db, path) = seeded_price_db("empty-batch");
+        db.update_prices(&[]).expect("空批次直接返回");
+        assert!((price_of(&db, "018966") - 1.0).abs() < 1e-9);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
@@ -1364,6 +1582,116 @@ mod tests {
         assert_eq!(date, yesterday);
         assert_eq!(rows.len(), 1);
         assert!((rows[0].drift_pp - (-5.6)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn 两种快照同一天一次写入且同日重跑覆盖() {
+        let db = memory_db();
+        let day = NaiveDate::from_ymd_opt(2026, 12, 8).expect("日期");
+        let legs = vec![LegSnapshot {
+            category: "us_stocks".into(),
+            value: 3_050.0,
+            drift_pp: -6.8,
+        }];
+
+        db.record_daily_snapshots(
+            &DailySnapshot {
+                date: day,
+                cash: 2_660.60,
+                holdings_value: 7_031.26,
+                total_value: 9_691.86,
+                fear_score: Some(35.7),
+            },
+            &legs,
+        )
+        .expect("写入两种快照");
+
+        let snap = db.previous_portfolio_snapshot(day).unwrap();
+        // previous_* 是「严格早于」，读不到当天——直接数行数确认落库。
+        assert!(snap.is_none());
+        let count: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM portfolio_snapshots", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, 1);
+        let count: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM leg_snapshots", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+
+        // 同日重跑：覆盖而非追加，两张表各一行。
+        db.record_daily_snapshots(
+            &DailySnapshot {
+                date: day,
+                cash: 2_660.60,
+                holdings_value: 7_040.00,
+                total_value: 9_700.60,
+                fear_score: Some(35.7),
+            },
+            &[LegSnapshot {
+                category: "us_stocks".into(),
+                value: 3_060.0,
+                drift_pp: -6.7,
+            }],
+        )
+        .expect("同日重跑");
+        let total: f64 = db
+            .conn
+            .query_row(
+                "SELECT total_value FROM portfolio_snapshots WHERE snap_date = ?",
+                params![day.format("%Y-%m-%d").to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!((total - 9_700.60).abs() < 1e-9, "同日重跑应覆盖资产快照");
+        let drift: f64 = db
+            .conn
+            .query_row(
+                "SELECT drift_pp FROM leg_snapshots WHERE snap_date = ?",
+                params![day.format("%Y-%m-%d").to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!((drift - (-6.7)).abs() < 1e-9, "同日重跑应覆盖腿快照");
+    }
+
+    #[test]
+    fn 腿快照写失败时资产快照一起回滚() {
+        // 「要么两张表一起更新，要么都不动」：把 leg_snapshots 删掉制造
+        // 第二段写入失败，资产快照不能单独留下——否则今日变化会拿今天的
+        // 资产对昨天的腿。
+        let db = memory_db();
+        db.conn
+            .execute_batch("DROP TABLE leg_snapshots")
+            .expect("制造失败");
+        let day = NaiveDate::from_ymd_opt(2026, 12, 8).expect("日期");
+        let error = db
+            .record_daily_snapshots(
+                &DailySnapshot {
+                    date: day,
+                    cash: 2_660.60,
+                    holdings_value: 7_031.26,
+                    total_value: 9_691.86,
+                    fear_score: Some(35.7),
+                },
+                &[LegSnapshot {
+                    category: "us_stocks".into(),
+                    value: 3_050.0,
+                    drift_pp: -6.8,
+                }],
+            )
+            .expect_err("腿快照表缺失应报错");
+        assert!(error.to_string().contains("leg_snapshots"), "实际: {error}");
+        let count: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM portfolio_snapshots", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, 0, "腿快照失败时资产快照必须一起回滚");
     }
 
     #[test]

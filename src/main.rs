@@ -178,7 +178,9 @@ fn cmd_config(key: Option<String>, value: Option<String>) -> Result<()> {
 /// 不阻塞配置修改本身。
 fn print_profile_switch_preview(old: &AppConfig, new: &AppConfig) {
     let attempted = (|| -> Result<()> {
-        let db = db::Database::open()?;
+        // 只读预览：切档位只写配置文件，不该顺手把账本建出来——否则紧接着
+        // 的 `mns init` 会以为「已有数据」并要求覆盖确认。
+        let db = db::Database::open_read_only()?;
         let history = db.recent_fear_greed_scores(90)?;
         let Some((&(snap_date, latest), _)) = history.split_last() else {
             println!("  （本地无恐贪快照，跳过调仓影响预告——运行一次 mns report 后可得）");
@@ -338,7 +340,8 @@ fn cmd_cash_withdraw(amount: f64, note: Option<String>) -> Result<()> {
 }
 
 fn cmd_portfolio() -> Result<()> {
-    let db = db::Database::open()?;
+    // 只读命令：连接标志层钉死「不碰账本」，省掉可写打开时的建表与修复扫描。
+    let db = db::Database::open_read_only()?;
     let config = AppConfig::load()?;
     let positions = db.list_positions()?;
     let cash = db.get_cash_balance()?;
@@ -431,7 +434,8 @@ fn cmd_portfolio() -> Result<()> {
 fn cmd_performance() -> Result<()> {
     use backtest::{BacktestConfig, Engine, SignalConfig};
 
-    let db = db::Database::open()?;
+    // 只读命令：连接标志层钉死「不碰账本」，省掉可写打开时的建表与修复扫描。
+    let db = db::Database::open_read_only()?;
     let config = AppConfig::load()?;
     let positions = db.list_positions()?;
     let cash = db.get_cash_balance()?;
@@ -1008,14 +1012,6 @@ async fn cmd_report_inner(
         .map(|p| p.market_value_or_cost())
         .sum::<f64>()
         + 0.0;
-    db.upsert_portfolio_snapshot(
-        today,
-        cash,
-        holdings_value,
-        cash + holdings_value,
-        Some(signal.effective_score),
-    )?;
-    let tracking_since = db.portfolio_tracking_since()?;
 
     // P1-3：过期检查必须在**报告生成路径**里做。报告是每周仪式产物，
     // 不能依赖守护进程恰好活着；每次出报告都顺手归档到期 24h 未处理的
@@ -1024,6 +1020,7 @@ async fn cmd_report_inner(
 
     // 腿快照与实际偏离同源（`actual_weight`），供明天的「今日变化」对比。
     // 观察日也写：变化行不是买卖建议，两个报告类型都该看到腿往哪边漂。
+    // 纯计算，先算完再落库——两种快照要在一个事务里写。
     let base_plan = strategy::calculate_rebalance_plan(
         &config,
         signal.effective_score,
@@ -1040,7 +1037,21 @@ async fn cmd_report_inner(
             drift_pp: leg.actual_drift_pp,
         })
         .collect();
-    db.upsert_leg_snapshots(today, &leg_rows)?;
+
+    // 两种快照同一天终态，一个事务写：要么一起更新，要么都不动。拆开提交
+    // 会在磁盘上留下「资产快照有、腿快照还是昨天」的半日状态，报告日也多
+    // 一次 fsync。读档（tracking_since / previous_*）全在提交之后。
+    db.record_daily_snapshots(
+        &db::DailySnapshot {
+            date: today,
+            cash,
+            holdings_value,
+            total_value: cash + holdings_value,
+            fear_score: Some(signal.effective_score),
+        },
+        &leg_rows,
+    )?;
+    let tracking_since = db.portfolio_tracking_since()?;
     let day_change = build_day_change(&db, today, cash, &positions, &base_plan, expired_tasks)?;
     let activity = report::month_activity(&db, &config)?;
     let execution = strategy::execution_card(
@@ -1196,7 +1207,8 @@ fn build_day_change(
 
 fn cmd_plan(monthly_arg: Option<f64>) -> Result<()> {
     let mut config = AppConfig::load()?;
-    let db = db::Database::open()?;
+    // 只读命令：plan 只算不记账（month_activity 也只读流水）。
+    let db = db::Database::open_read_only()?;
 
     let monthly = monthly_arg.unwrap_or(config.cashflow.monthly);
     if monthly <= 0.0 {
@@ -1262,7 +1274,8 @@ fn cmd_plan(monthly_arg: Option<f64>) -> Result<()> {
 /// 买入冷静期：只读当前情绪状态，给出二次确认提示，不改动任何仓位。
 fn cmd_guard() -> Result<()> {
     let config = AppConfig::load()?;
-    let db = db::Database::open()?;
+    // 只读命令：护栏只读现有快照，不落任何日志。
+    let db = db::Database::open_read_only()?;
     let history = db.recent_fear_greed_scores(90)?;
     let latest = history
         .last()
@@ -1289,7 +1302,8 @@ fn cmd_guard() -> Result<()> {
 }
 
 fn cmd_history(limit: i64) -> Result<()> {
-    let db = db::Database::open()?;
+    // 只读命令：流水查询不写库。
+    let db = db::Database::open_read_only()?;
     let txs = db.list_transactions(limit)?;
 
     if txs.is_empty() {
@@ -2443,6 +2457,16 @@ async fn cmd_update_prices() -> Result<()> {
         return Ok(());
     }
 
+    // 整批一个事务：抓价已经结束（HTTP 在事务外），这里只落库、只提交一次。
+    // 任何一只失败（例如资产已被删除）都整体回滚，不会留下「前几只新价、
+    // 后几只旧价」的中间态。先落库再打表：失败时不会打出一张没有数据的表。
+    let writes: Vec<(&str, f64, Option<chrono::NaiveDate>)> = batch
+        .updates
+        .iter()
+        .map(|update| (update.asset_code.as_str(), update.new_price, update.as_of))
+        .collect();
+    db.update_prices(&writes)?;
+
     println!(
         "{:<10} {:<20} {:>12} {:>12} {:>8}",
         "代码", "名称", "原价格", "新价格", "来源"
@@ -2450,8 +2474,6 @@ async fn cmd_update_prices() -> Result<()> {
     println!("{}", "-".repeat(66));
 
     for update in &batch.updates {
-        db.update_price(&update.asset_code, update.new_price, update.as_of)?;
-
         let old = update
             .old_price
             .map(|p| format!("{:.4}", p))
