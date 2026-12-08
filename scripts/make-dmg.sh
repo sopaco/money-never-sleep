@@ -136,7 +136,7 @@ fi
 # 失败只警告：没有 dSYM 的版本照样能跑，只是崩溃栈只剩地址，发版不该被
 # 调试资料挡住。
 DSYM_DIR="$DIST/dSYM/$VERSION"
-echo "==> 归档 dSYM（$DSYM_DIR）"
+echo "==> 归档 dSYM（${DSYM_DIR}）"
 mkdir -p "$DSYM_DIR"
 for artifact in "$BIN" "$CLI_BIN" "$HELP_BIN" "$BUTLER_BIN" "$BUTLERD_BIN"; do
     name="$(basename "$artifact")"
@@ -223,7 +223,7 @@ PLIST
 # 失败只警告：没裁剪的二进制更大但功能相同，不该挡住发版。
 for artifact in "$EXECUTABLE" "$CLI" "$HELP" "$BUTLER" "$BUTLERD"; do
     strip "$APP/Contents/MacOS/$artifact" \
-        || echo "⚠️  strip 失败（$artifact）：产物偏大但可用" >&2
+        || echo "⚠️  strip 失败（${artifact}）：产物偏大但可用" >&2
 done
 
 # Signing identity: ad-hoc by default. Hardened runtime is only meaningful with
